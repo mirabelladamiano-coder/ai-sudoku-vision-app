@@ -10,6 +10,8 @@ import {
   Alert,
   Linking,
   Animated,
+  Platform,
+  Modal,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
@@ -54,19 +56,28 @@ const isTemporaryServerError = (err) => {
   );
 };
 
-async function callGeminiWithRetry(requestFn, maxRetries = 2) {
+const GEMINI_MODEL = 'gemini-3.8-flash';
+
+async function callGeminiWithRetry(buildRequestFn, maxRetries = 0) {
   let lastError;
+
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      return await requestFn();
+      return await buildRequestFn(GEMINI_MODEL);
     } catch (err) {
       lastError = err;
-      if (isQuotaExceededError(err) || !isTemporaryServerError(err) || attempt === maxRetries) {
+      if (maxRetries === 0 || isQuotaExceededError(err)) {
         throw err;
       }
-      await sleep(700 * (attempt + 1));
+      if (!isTemporaryServerError(err) || attempt === maxRetries) {
+        break;
+      }
+      const jitter = Math.floor(Math.random() * 350);
+      const delay = 800 * Math.pow(2, attempt) + jitter;
+      await sleep(delay);
     }
   }
+
   throw lastError;
 }
 
@@ -280,12 +291,10 @@ function verifyOrSuggestMoveLocal(
   preferredBlock = null,
   editedCell = null
 ) {
-  // 1. Verifica Blocco: cerca esclusivamente dentro il blocco 3x3 scelto
   if (interaction === 'block' && preferredBlock) {
     return getLocalMoveForTarget(inputGrid, null, preferredBlock);
   }
 
-  // 2. Verifica Cella: controlla esclusivamente la cella selezionata (o suggerisce se vuota)
   if (interaction === 'cell' && preferredCell) {
     const { row, col } = preferredCell;
     const cellVal = inputGrid[row][col];
@@ -328,7 +337,6 @@ function verifyOrSuggestMoveLocal(
     };
   }
 
-  // 3. Correggi Cella: se è stata appena modificata una cella con valore > 0, verifica solo quella
   if (interaction === 'edit' && editedCell && inputGrid[editedCell.row]?.[editedCell.col] !== 0) {
     const { row, col } = editedCell;
     const userVal = inputGrid[row][col];
@@ -370,10 +378,9 @@ function verifyOrSuggestMoveLocal(
 }
 
 export default function App() {
-  const [selectedMode, setSelectedMode] = useState('move'); // 'move' | 'solve'
+  const [selectedMode, setSelectedMode] = useState('move');
   const [localOnlyMode, setLocalOnlyMode] = useState(true);
 
-  // 'edit' | 'cell' | 'block'
   const [gridInteraction, setGridInteraction] = useState('edit');
   const [chosenBlock, setChosenBlock] = useState({ br: 0, bc: 0 });
 
@@ -395,7 +402,97 @@ export default function App() {
   const [showOverlay, setShowOverlay] = useState(true);
   const [isSpeaking, setIsSpeaking] = useState(false);
 
+  const [webcamModalVisible, setWebcamModalVisible] = useState(false);
+  const [webcamError, setWebcamError] = useState('');
+  const videoRef = useRef(null);
+  const streamRef = useRef(null);
+
   const pulseAnim = useRef(new Animated.Value(1)).current;
+
+  const stopWebcamStream = () => {
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((track) => track.stop());
+      streamRef.current = null;
+    }
+    if (Platform.OS === 'web' && videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+  };
+
+  const closeWebcamModal = () => {
+    stopWebcamStream();
+    setWebcamError('');
+    setWebcamModalVisible(false);
+  };
+
+  const openWebWebcam = async () => {
+    setWebcamError('');
+    setWebcamModalVisible(true);
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices ||
+      !navigator.mediaDevices.getUserMedia
+    ) {
+      setWebcamError(
+        'Questo browser non supporta l’accesso diretto alla webcam. Usa "Scegli da Galleria" o "Carica Sudoku di Prova".'
+      );
+      return;
+    }
+
+    try {
+      stopWebcamStream();
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: 'environment',
+          width: { ideal: 640 },
+          height: { ideal: 640 },
+          aspectRatio: { ideal: 1 },
+        },
+        audio: false,
+      });
+      streamRef.current = stream;
+
+      if (videoRef.current) {
+        videoRef.current.srcObject = stream;
+        await videoRef.current.play();
+      }
+    } catch (err) {
+      console.error(err);
+      setWebcamError(
+        'Impossibile accedere alla webcam del PC. Controlla i permessi del browser (e che il sito sia su localhost o HTTPS).'
+      );
+    }
+  };
+
+  const captureFromWebWebcam = async () => {
+    if (Platform.OS !== 'web' || !videoRef.current || typeof document === 'undefined') return;
+    const videoEl = videoRef.current;
+    const srcWidth = videoEl.videoWidth || 640;
+    const srcHeight = videoEl.videoHeight || 480;
+
+    if (!srcWidth || !srcHeight) {
+      setWebcamError('Webcam non ancora pronta. Attendi un istante e riprova.');
+      return;
+    }
+
+    const side = Math.min(srcWidth, srcHeight);
+    const sx = Math.floor((srcWidth - side) / 2);
+    const sy = Math.floor((srcHeight - side) / 2);
+
+    const canvas = document.createElement('canvas');
+    canvas.width = side;
+    canvas.height = side;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(videoEl, sx, sy, side, side, 0, 0, side, side);
+
+    const dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+    const base64Data = dataUrl.split(',')[1] || '';
+
+    closeWebcamModal();
+    setImage(dataUrl);
+    await extractGridFromImage(base64Data, selectedMode);
+  };
 
   useEffect(() => {
     const loop = Animated.loop(
@@ -407,6 +504,7 @@ export default function App() {
     loop.start();
     return () => {
       loop.stop();
+      stopWebcamStream();
       Speech.stop?.();
     };
   }, [pulseAnim]);
@@ -555,6 +653,11 @@ export default function App() {
       return;
     }
 
+    if (Platform.OS === 'web') {
+      await openWebWebcam();
+      return;
+    }
+
     const existingPermission = await ImagePicker.getCameraPermissionsAsync();
     let finalPermission = existingPermission;
 
@@ -606,9 +709,9 @@ export default function App() {
     setHintLevel(1);
 
     try {
-      const response = await callGeminiWithRetry(() =>
+      const response = await callGeminiWithRetry((modelName) =>
         ai.models.generateContent({
-          model: 'gemini-3.8-flash',
+          model: modelName,
           contents: [
             {
               inlineData: {
@@ -740,9 +843,9 @@ export default function App() {
       : 'Trova LA PROSSIMA mossa più facile ed evidente da compiere. ';
 
     try {
-      const response = await callGeminiWithRetry(() =>
+      const response = await callGeminiWithRetry((modelName) =>
         ai.models.generateContent({
-          model: 'gemini-3.8-flash',
+          model: modelName,
           contents: [
             {
               text:
@@ -824,9 +927,9 @@ export default function App() {
     setLoadingLabel('Risoluzione completa del Sudoku in corso...');
 
     try {
-      const response = await callGeminiWithRetry(() =>
+      const response = await callGeminiWithRetry((modelName) =>
         ai.models.generateContent({
-          model: 'gemini-3.8-flash',
+          model: modelName,
           contents: [
             {
               text:
@@ -1047,7 +1150,8 @@ export default function App() {
               onPress={takePhotoWithCamera}
             >
               <Text style={styles.primaryButtonText}>
-                📷 Scatta Foto ({selectedMode === 'move' ? 'Mossa' : 'Risolvi'})
+                📷 {Platform.OS === 'web' ? 'Scatta Foto (Webcam)' : 'Scatta Foto'} (
+                {selectedMode === 'move' ? 'Mossa' : 'Risolvi'})
               </Text>
             </TouchableOpacity>
 
@@ -1396,6 +1500,51 @@ export default function App() {
             </View>
           )}
         </ScrollView>
+
+        {Platform.OS === 'web' && (
+          <Modal
+            visible={webcamModalVisible}
+            transparent
+            animationType="fade"
+            onRequestClose={closeWebcamModal}
+          >
+            <View style={styles.webcamBackdrop}>
+              <View style={styles.webcamCard}>
+                <Text style={styles.webcamTitle}>Scatta Foto con Webcam</Text>
+                {webcamError ? (
+                  <Text style={styles.webcamErrorText}>{webcamError}</Text>
+                ) : (
+                  <View style={styles.webcamVideoBox}>
+                    <video
+                      ref={videoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      style={{
+                        width: '100%',
+                        height: '100%',
+                        objectFit: 'contain',
+                        display: 'block',
+                        backgroundColor: '#111827',
+                      }}
+                    />
+                  </View>
+                )}
+
+                <View style={styles.webcamActions}>
+                  {!webcamError && (
+                    <TouchableOpacity style={styles.webcamCaptureBtn} onPress={captureFromWebWebcam}>
+                      <Text style={styles.webcamCaptureText}>📸 Cattura Foto</Text>
+                    </TouchableOpacity>
+                  )}
+                  <TouchableOpacity style={styles.webcamCloseBtn} onPress={closeWebcamModal}>
+                    <Text style={styles.webcamCloseText}>Chiudi</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+            </View>
+          </Modal>
+        )}
       </SafeAreaView>
     </SafeAreaProvider>
   );
@@ -1955,5 +2104,67 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: '#334155',
     lineHeight: 22,
+  },
+  webcamBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(15, 23, 42, 0.7)',
+    justifyContent: 'center',
+    padding: 18,
+  },
+  webcamCard: {
+    backgroundColor: '#ffffff',
+    borderRadius: 18,
+    padding: 16,
+    gap: 12,
+    borderWidth: 1,
+    borderColor: '#e9d5ff',
+  },
+  webcamTitle: {
+    fontSize: 16,
+    fontWeight: '700',
+    color: '#581c87',
+    textAlign: 'center',
+  },
+  webcamVideoBox: {
+    width: '100%',
+    aspectRatio: 1,
+    maxHeight: 360,
+    borderRadius: 12,
+    overflow: 'hidden',
+    backgroundColor: '#111827',
+  },
+  webcamErrorText: {
+    fontSize: 13,
+    color: '#991b1b',
+    fontWeight: '600',
+    lineHeight: 19,
+  },
+  webcamActions: {
+    flexDirection: 'row',
+    gap: 10,
+  },
+  webcamCaptureBtn: {
+    flex: 1,
+    backgroundColor: '#7c3aed',
+    paddingVertical: 12,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  webcamCaptureText: {
+    color: '#ffffff',
+    fontWeight: '700',
+    fontSize: 13.5,
+  },
+  webcamCloseBtn: {
+    backgroundColor: '#f3e8ff',
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  webcamCloseText: {
+    color: '#581c87',
+    fontWeight: '700',
+    fontSize: 13.5,
   },
 });
