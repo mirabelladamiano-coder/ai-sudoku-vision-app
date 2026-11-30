@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import {
   StyleSheet,
   Text,
@@ -16,9 +16,6 @@ import {
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
 import * as Speech from 'expo-speech';
-import { GoogleGenAI, Type } from '@google/genai';
-
-const ai = new GoogleGenAI({ apiKey: process.env.EXPO_PUBLIC_GEMINI_API_KEY });
 
 const createEmptyGrid = () => Array.from({ length: 9 }, () => Array(9).fill(0));
 const cloneGrid = (grid) => grid.map((row) => [...row]);
@@ -35,50 +32,62 @@ const SAMPLE_SUDOKU_GRID = [
   [0, 0, 0, 0, 8, 0, 0, 7, 9],
 ];
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+// Catena di fallback richiesta: Gemini 3.5 -> 3.6 -> 3.8
+const MODEL_CHAIN = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.8-flash',
+];
+const MODEL_TIMEOUT_MS = 12000;
+const LOCAL_HISTORY_STORAGE_KEY = 'ai_sudoku_vision_permanent_history_v1';
 
-const isQuotaExceededError = (err) => {
-  const msg = String(err?.message || '');
-  return (
-    msg.includes('429') ||
-    msg.includes('RESOURCE_EXHAUSTED') ||
-    msg.includes('Quota exceeded') ||
-    msg.includes('quota')
-  );
-};
+// URL server opzionale per APK/Expo Go (sul web usa automaticamente window.location.origin)
+const REMOTE_SERVER_URL = '';
 
-const isTemporaryServerError = (err) => {
-  const msg = String(err?.message || '');
-  return (
-    msg.includes('503') ||
-    msg.includes('UNAVAILABLE') ||
-    msg.includes('high demand')
-  );
-};
+function getServerBaseUrl() {
+  if (Platform.OS === 'web' && typeof window !== 'undefined' && window.location?.origin) {
+    return window.location.origin;
+  }
+  return REMOTE_SERVER_URL.trim().replace(/\/+$/, '');
+}
 
-const GEMINI_MODEL = 'gemini-3.8-flash';
+async function fetchWithTimeout(url, options, timeoutMs = MODEL_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-async function callGeminiWithRetry(buildRequestFn, maxRetries = 0) {
-  let lastError;
-
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+function parseJsonLoose(rawText) {
+  if (!rawText || typeof rawText !== 'string') return null;
+  const cleaned = rawText.replace(/```json|```/gi, '').trim();
+  try {
+    return JSON.parse(cleaned);
+  } catch (_) {
+    const match = cleaned.match(/\{[\s\S]*\}/);
+    if (!match) return null;
     try {
-      return await buildRequestFn(GEMINI_MODEL);
-    } catch (err) {
-      lastError = err;
-      if (maxRetries === 0 || isQuotaExceededError(err)) {
-        throw err;
-      }
-      if (!isTemporaryServerError(err) || attempt === maxRetries) {
-        break;
-      }
-      const jitter = Math.floor(Math.random() * 350);
-      const delay = 800 * Math.pow(2, attempt) + jitter;
-      await sleep(delay);
+      return JSON.parse(match[0]);
+    } catch (_) {
+      return null;
     }
   }
+}
 
-  throw lastError;
+function isValid9x9Grid(candidate) {
+  return (
+    Array.isArray(candidate) &&
+    candidate.length === 9 &&
+    candidate.every(
+      (row) =>
+        Array.isArray(row) &&
+        row.length === 9 &&
+        row.every((n) => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 9)
+    )
+  );
 }
 
 function getValidCandidates(grid, r, c) {
@@ -186,6 +195,196 @@ function solveSudokuBacktracking(inputGrid) {
   return backtrack() ? grid : null;
 }
 
+function shuffleArray(items) {
+  const arr = [...items];
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [arr[i], arr[j]] = [arr[j], arr[i]];
+  }
+  return arr;
+}
+
+function fillBoardRandomly(grid) {
+  for (let r = 0; r < 9; r++) {
+    for (let c = 0; c < 9; c++) {
+      if (grid[r][c] === 0) {
+        for (const num of shuffleArray([1, 2, 3, 4, 5, 6, 7, 8, 9])) {
+          if (getValidCandidates(grid, r, c).includes(num)) {
+            grid[r][c] = num;
+            if (fillBoardRandomly(grid)) return true;
+            grid[r][c] = 0;
+          }
+        }
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function generateRandomSudokuBoard(cluesCount = 34) {
+  const solution = createEmptyGrid();
+  fillBoardRandomly(solution);
+  const puzzle = cloneGrid(solution);
+  const positions = shuffleArray(
+    Array.from({ length: 81 }, (_, idx) => [Math.floor(idx / 9), idx % 9])
+  );
+  const toRemove = Math.max(18, Math.min(54, 81 - cluesCount));
+  for (let i = 0; i < toRemove; i++) {
+    const [r, c] = positions[i];
+    puzzle[r][c] = 0;
+  }
+  return { puzzle, solution };
+}
+
+function isUserCellCorrect(r, c, currentGrid, initialGrid, solutionGrid) {
+  if (!initialGrid || initialGrid[r][c] !== 0) return null;
+  const val = currentGrid[r][c];
+  if (!val) return null;
+
+  if (solutionGrid && solutionGrid[r][c] !== 0) {
+    return val === solutionGrid[r][c];
+  }
+
+  const copyWithoutCell = cloneGrid(currentGrid);
+  copyWithoutCell[r][c] = 0;
+  const validPlacement = getValidCandidates(copyWithoutCell, r, c).includes(val);
+  return validPlacement && Boolean(solveSudokuBacktracking(currentGrid));
+}
+
+function calculateAttemptStats(currentGrid, initialGrid, solutionGrid) {
+  let rightCount = 0;
+  let wrongCount = 0;
+  let totalFilledByUser = 0;
+
+  for (let r = 0; r < 9; r++) {
+    for (let c = 0; c < 9; c++) {
+      const check = isUserCellCorrect(r, c, currentGrid, initialGrid, solutionGrid);
+      if (check !== null) {
+        totalFilledByUser++;
+        if (check) rightCount++;
+        else wrongCount++;
+      }
+    }
+  }
+
+  const totalAnswered = rightCount + wrongCount;
+  const accuracyPct = totalAnswered > 0 ? Math.round((rightCount / totalAnswered) * 100) : 0;
+  const isCompleted =
+    currentGrid.every((row, r) =>
+      row.every((val, c) => {
+        if (val === 0) return false;
+        if (solutionGrid && solutionGrid[r][c] !== 0) return val === solutionGrid[r][c];
+        return true;
+      })
+    ) && wrongCount === 0;
+
+  return {
+    rightCount,
+    wrongCount,
+    totalFilledByUser,
+    accuracyPct,
+    isCompleted,
+  };
+}
+
+// Chiama il server AI (/api/gemini) provando in ordine 3.5 -> 3.6 -> 3.8
+async function callAiServerChain({ prompt, imageBase64, mode, onModelAttempt }) {
+  const baseUrl = getServerBaseUrl();
+  if (!baseUrl) {
+    throw new Error('URL del server AI non configurato.');
+  }
+
+  let lastError = 'Il server AI non ha restituito una risposta valida.';
+
+  for (const modelName of MODEL_CHAIN) {
+    if (typeof onModelAttempt === 'function') {
+      onModelAttempt(modelName);
+    }
+
+    try {
+      const res = await fetchWithTimeout(
+        `${baseUrl}/api/gemini`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            model: modelName,
+            mode,
+            prompt,
+            imageBase64: imageBase64 || null,
+            mimeType: 'image/jpeg',
+          }),
+        },
+        MODEL_TIMEOUT_MS
+      );
+
+      if (!res.ok) {
+        const errBody = await res.text().catch(() => '');
+        lastError = `Modello ${modelName}: errore HTTP ${res.status}${errBody ? ` (${errBody.slice(0, 120)})` : ''}`;
+        continue;
+      }
+
+      const data = await res.json();
+      const rawText = typeof data?.text === 'string' ? data.text.trim() : '';
+      if (rawText) {
+        return {
+          text: rawText,
+          payload: data,
+          modelUsed: data?.model || modelName,
+        };
+      }
+
+      lastError = `Modello ${modelName}: risposta vuota dal server.`;
+    } catch (err) {
+      lastError =
+        err?.name === 'AbortError'
+          ? `Modello ${modelName}: timeout superato.`
+          : `Modello ${modelName}: errore di connessione al server AI.`;
+    }
+  }
+
+  throw new Error(lastError);
+}
+
+function readPermanentHistory() {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = window.localStorage.getItem(LOCAL_HISTORY_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    }
+  } catch (_) {}
+  return Array.isArray(global.__SUDOKU_PERMANENT_HISTORY__) ? global.__SUDOKU_PERMANENT_HISTORY__ : [];
+}
+
+function writePermanentHistory(items) {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.setItem(LOCAL_HISTORY_STORAGE_KEY, JSON.stringify(items));
+    }
+  } catch (_) {}
+  global.__SUDOKU_PERMANENT_HISTORY__ = items;
+}
+
+async function syncHistoryToServerIfAvailable(items) {
+  const baseUrl = getServerBaseUrl();
+  if (!baseUrl) return;
+  try {
+    await fetchWithTimeout(
+      `${baseUrl}/api/history`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ history: items }),
+      },
+      3000
+    );
+  } catch (_) {}
+}
+
 function getLocalMoveForTarget(inputGrid, preferredCell = null, preferredBlock = null) {
   const conflict = hasGridConflicts(inputGrid);
   if (conflict) {
@@ -196,7 +395,7 @@ function getLocalMoveForTarget(inputGrid, preferredCell = null, preferredBlock =
   if (!solved) {
     return {
       error:
-        'Questa griglia non ha una soluzione valida in locale. Controlla eventuali cifre inserite a mano.',
+        'Questa griglia non ha una soluzione valida. Controlla eventuali cifre lette male o inserite a mano.',
     };
   }
 
@@ -378,9 +577,10 @@ function verifyOrSuggestMoveLocal(
 }
 
 export default function App() {
-  const [selectedMode, setSelectedMode] = useState('move');
-  const [localOnlyMode, setLocalOnlyMode] = useState(true);
+  const [activeSection, setActiveSection] = useState('play'); // 'play' | 'history'
+  const [selectedMode, setSelectedMode] = useState('move'); // 'move' | 'solve'
 
+  // 'edit' | 'cell' | 'block'
   const [gridInteraction, setGridInteraction] = useState('edit');
   const [chosenBlock, setChosenBlock] = useState({ br: 0, bc: 0 });
 
@@ -389,7 +589,10 @@ export default function App() {
   const [loadingLabel, setLoadingLabel] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
-  const [grid, setGrid] = useState(createEmptyGrid());
+  const [sessionId, setSessionId] = useState(() => `sudoku-${Date.now()}`);
+  const [initialGrid, setInitialGrid] = useState(() => cloneGrid(SAMPLE_SUDOKU_GRID));
+  const [solutionGrid, setSolutionGrid] = useState(() => solveSudokuBacktracking(SAMPLE_SUDOKU_GRID));
+  const [grid, setGrid] = useState(() => cloneGrid(SAMPLE_SUDOKU_GRID));
   const [hasGrid, setHasGrid] = useState(false);
   const [selectedCell, setSelectedCell] = useState(null);
   const [lastEditedCell, setLastEditedCell] = useState(null);
@@ -402,12 +605,97 @@ export default function App() {
   const [showOverlay, setShowOverlay] = useState(true);
   const [isSpeaking, setIsSpeaking] = useState(false);
 
+  const [history, setHistory] = useState(() => readPermanentHistory());
+  const [selectedHistoryId, setSelectedHistoryId] = useState(null);
+
+  // Stato per webcam quando Platform.OS === 'web'
   const [webcamModalVisible, setWebcamModalVisible] = useState(false);
   const [webcamError, setWebcamError] = useState('');
   const videoRef = useRef(null);
   const streamRef = useRef(null);
 
   const pulseAnim = useRef(new Animated.Value(1)).current;
+
+  const currentStats = useMemo(
+    () => calculateAttemptStats(grid, initialGrid, solutionGrid),
+    [grid, initialGrid, solutionGrid]
+  );
+
+  const selectedHistoryItem = useMemo(
+    () => history.find((item) => item.id === selectedHistoryId) || null,
+    [history, selectedHistoryId]
+  );
+
+  useEffect(() => {
+    writePermanentHistory(history);
+  }, [history]);
+
+  useEffect(() => {
+    if (!hasGrid) return;
+    const stats = calculateAttemptStats(grid, initialGrid, solutionGrid);
+    if (stats.totalFilledByUser === 0 && !stats.isCompleted) return;
+
+    const record = {
+      id: sessionId,
+      savedAt: new Date().toLocaleString('it-IT'),
+      status: stats.isCompleted ? 'Completato' : 'Incompleto',
+      rightCount: stats.rightCount,
+      wrongCount: stats.wrongCount,
+      accuracyPct: stats.accuracyPct,
+      note: stats.isCompleted ? 'Partita completata' : 'Partita in corso / salvata',
+      initialGrid: cloneGrid(initialGrid),
+      solutionGrid: solutionGrid ? cloneGrid(solutionGrid) : null,
+      userGrid: cloneGrid(grid),
+    };
+
+    setHistory((prev) => {
+      const others = prev.filter((item) => item.id !== sessionId);
+      const updated = [record, ...others].slice(0, 80);
+      writePermanentHistory(updated);
+      return updated;
+    });
+  }, [hasGrid, grid, initialGrid, solutionGrid, sessionId]);
+
+  useEffect(() => {
+    if (Platform.OS !== 'web' || typeof window === 'undefined') return;
+    const flushHistoryNow = () => {
+      const latest = readPermanentHistory();
+      writePermanentHistory(latest);
+    };
+    window.addEventListener('beforeunload', flushHistoryNow);
+    document.addEventListener('visibilitychange', flushHistoryNow);
+    return () => {
+      window.removeEventListener('beforeunload', flushHistoryNow);
+      document.removeEventListener('visibilitychange', flushHistoryNow);
+    };
+  }, []);
+
+  const persistCurrentToHistory = (gridSnapshot = grid, noteLabel = '') => {
+    if (!hasGrid) return;
+    const stats = calculateAttemptStats(gridSnapshot, initialGrid, solutionGrid);
+    if (stats.totalFilledByUser === 0 && !stats.isCompleted) return;
+
+    const record = {
+      id: sessionId,
+      savedAt: new Date().toLocaleString('it-IT'),
+      status: stats.isCompleted ? 'Completato' : 'Incompleto',
+      rightCount: stats.rightCount,
+      wrongCount: stats.wrongCount,
+      accuracyPct: stats.accuracyPct,
+      note: noteLabel,
+      initialGrid: cloneGrid(initialGrid),
+      solutionGrid: solutionGrid ? cloneGrid(solutionGrid) : null,
+      userGrid: cloneGrid(gridSnapshot),
+    };
+
+    setHistory((prev) => {
+      const others = prev.filter((item) => item.id !== sessionId);
+      const next = [record, ...others].slice(0, 80);
+      writePermanentHistory(next);
+      syncHistoryToServerIfAvailable(next);
+      return next;
+    });
+  };
 
   const stopWebcamStream = () => {
     if (streamRef.current) {
@@ -435,7 +723,7 @@ export default function App() {
       !navigator.mediaDevices.getUserMedia
     ) {
       setWebcamError(
-        'Questo browser non supporta l’accesso diretto alla webcam. Usa "Scegli da Galleria" o "Carica Sudoku di Prova".'
+        'Questo browser non supporta l’accesso diretto alla webcam. Usa "Scegli da Galleria".'
       );
       return;
     }
@@ -491,7 +779,7 @@ export default function App() {
 
     closeWebcamModal();
     setImage(dataUrl);
-    await extractGridFromImage(base64Data, selectedMode);
+    await processPhotoWithServerAi(base64Data, selectedMode);
   };
 
   useEffect(() => {
@@ -511,11 +799,11 @@ export default function App() {
 
   const getAvatarState = () => {
     if (errorMsg) return { emoji: '🤔', label: 'Controlliamo insieme' };
-    if (loading) return { emoji: '🧠', label: 'Sto ragionando...' };
+    if (loading) return { emoji: '🧠', label: 'Analizzo la foto...' };
     if (solvedGrid) return { emoji: '🎉', label: 'Sudoku completato!' };
     if (moveHint?.isRight === true) return { emoji: '✅', label: 'Mossa giusta!' };
     if (moveHint?.isRight === false) return { emoji: '❌', label: 'Mossa sbagliata' };
-    if (moveHint) return { emoji: '💡', label: 'Ho trovato una mossa!' };
+    if (moveHint) return { emoji: '💡', label: 'Mossa trovata!' };
     return { emoji: '🦉', label: 'Pronto ad aiutarti' };
   };
 
@@ -536,81 +824,58 @@ export default function App() {
     });
   };
 
-  const applyLocalModeResult = (
-    targetGrid,
-    modeToRun,
-    interaction = gridInteraction,
-    cellOverride = selectedCell,
-    blockOverride = chosenBlock,
-    editedOverride = lastEditedCell
-  ) => {
-    if (modeToRun === 'move') {
-      setSolvedGrid(null);
-      const prefCell = interaction === 'cell' ? cellOverride : null;
-      const prefBlock = interaction === 'block' ? blockOverride : null;
-      const activeEdited = interaction === 'edit' ? editedOverride : null;
-      const res = verifyOrSuggestMoveLocal(
-        targetGrid,
-        interaction,
-        prefCell,
-        prefBlock,
-        activeEdited
-      );
-      if (res.hint) {
-        setMoveHint(res.hint);
-        setHintLevel(res.hint.isRight !== undefined ? 3 : 1);
-        setErrorMsg('');
-      } else {
-        setMoveHint(null);
-        setErrorMsg(res.error || 'Nessuna mossa trovata.');
-      }
-    } else {
-      setMoveHint(null);
-      const sol = solveSudokuBacktracking(targetGrid);
-      if (sol) {
-        setSolvedGrid(sol);
-        setErrorMsg('');
-      } else {
-        setSolvedGrid(null);
-        setErrorMsg('Griglia non risolvibile in locale: verifica eventuali cifre errate.');
-      }
-    }
-  };
-
-  const loadSampleSudokuWithImage = (uri, modeToRun = selectedMode) => {
+  const loadSampleSudoku = (modeToRun = selectedMode) => {
     Speech.stop?.();
     setIsSpeaking(false);
-    setErrorMsg('');
-    setImage(uri);
+    persistCurrentToHistory(grid, 'Salvato prima del Sudoku di prova');
+    const sample = cloneGrid(SAMPLE_SUDOKU_GRID);
+    const sol = solveSudokuBacktracking(sample);
+    setSessionId(`sudoku-${Date.now()}`);
+    setInitialGrid(sample);
+    setSolutionGrid(sol);
+    setGrid(cloneGrid(sample));
+    setHasGrid(true);
+    setImage(null);
     setSelectedCell(null);
     setLastEditedCell(null);
-    setHintLevel(1);
-
-    const sample = cloneGrid(SAMPLE_SUDOKU_GRID);
-    setGrid(sample);
-    setHasGrid(true);
-
-    if (localOnlyMode) {
-      applyLocalModeResult(sample, modeToRun, gridInteraction, null, chosenBlock, null);
-    } else if (modeToRun === 'move') {
-      runSuggestMove(sample, gridInteraction, null, chosenBlock, null);
+    setSolvedGrid(null);
+    setErrorMsg('');
+    if (modeToRun === 'move') {
+      const localMove = verifyOrSuggestMoveLocal(sample, 'edit');
+      setMoveHint(localMove.hint || null);
+      setHintLevel(1);
     } else {
-      runSolveSudoku(sample);
+      setMoveHint(null);
+      setSolvedGrid(sol);
     }
   };
 
-  const loadSampleSudoku = (modeToRun = selectedMode) => {
-    loadSampleSudokuWithImage(null, modeToRun);
+  const generateRandomSudokuAction = (modeToRun = selectedMode) => {
+    Speech.stop?.();
+    setIsSpeaking(false);
+    persistCurrentToHistory(grid, 'Salvato prima di un nuovo Sudoku');
+    const generated = generateRandomSudokuBoard(34);
+    setSessionId(`sudoku-${Date.now()}`);
+    setInitialGrid(cloneGrid(generated.puzzle));
+    setSolutionGrid(cloneGrid(generated.solution));
+    setGrid(cloneGrid(generated.puzzle));
+    setHasGrid(true);
+    setImage(null);
+    setSelectedCell(null);
+    setLastEditedCell(null);
+    setSolvedGrid(null);
+    setErrorMsg('');
+    if (modeToRun === 'move') {
+      const localMove = verifyOrSuggestMoveLocal(generated.puzzle, 'edit');
+      setMoveHint(localMove.hint || null);
+      setHintLevel(1);
+    } else {
+      setMoveHint(null);
+      setSolvedGrid(cloneGrid(generated.solution));
+    }
   };
 
   const pickImageFromGallery = async () => {
-    if (localOnlyMode) {
-      setErrorMsg(
-        'Scegli da Galleria richiede "🌐 Gemini API" (OCR). Seleziona "🌐 Gemini API" oppure usa "🧪 Carica Sudoku di Prova".'
-      );
-      return;
-    }
-
     const existingPermission = await ImagePicker.getMediaLibraryPermissionsAsync();
     let finalPermission = existingPermission;
 
@@ -641,18 +906,11 @@ export default function App() {
     if (!pickerResult.canceled && pickerResult.assets?.[0]) {
       const asset = pickerResult.assets[0];
       setImage(asset.uri);
-      await extractGridFromImage(asset.base64, selectedMode);
+      await processPhotoWithServerAi(asset.base64, selectedMode);
     }
   };
 
   const takePhotoWithCamera = async () => {
-    if (localOnlyMode) {
-      setErrorMsg(
-        'Scatta Foto richiede "🌐 Gemini API" (OCR). Seleziona "🌐 Gemini API" oppure usa "🧪 Carica Sudoku di Prova".'
-      );
-      return;
-    }
-
     if (Platform.OS === 'web') {
       await openWebWebcam();
       return;
@@ -687,20 +945,22 @@ export default function App() {
     if (!cameraResult.canceled && cameraResult.assets?.[0]) {
       const asset = cameraResult.assets[0];
       setImage(asset.uri);
-      await extractGridFromImage(asset.base64, selectedMode);
+      await processPhotoWithServerAi(asset.base64, selectedMode);
     }
   };
 
-  const extractGridFromImage = async (base64Data, modeToRun) => {
-    if (localOnlyMode) {
-      setErrorMsg('Il riconoscimento OCR da foto è disponibile solo con "🌐 Gemini API".');
+  // Analizza la foto sul server AI (/api/gemini) e restituisce ESATTAMENTE ciò che ha chiesto l'utente ('move' oppure 'solve')
+  const processPhotoWithServerAi = async (base64Data, modeToRun) => {
+    Speech.stop?.();
+    setIsSpeaking(false);
+
+    if (!base64Data) {
+      setErrorMsg('Impossibile leggere i dati della foto. Riprova a scattare o scegliere l’immagine.');
       return;
     }
 
-    Speech.stop?.();
-    setIsSpeaking(false);
     setLoading(true);
-    setLoadingLabel('Riconoscimento griglia Sudoku (OCR)...');
+    setLoadingLabel('Invio foto al server AI (3.5 → 3.6 → 3.8)...');
     setErrorMsg('');
     setMoveHint(null);
     setSolvedGrid(null);
@@ -709,78 +969,84 @@ export default function App() {
     setHintLevel(1);
 
     try {
-      const response = await callGeminiWithRetry((modelName) =>
-        ai.models.generateContent({
-          model: modelName,
-          contents: [
-            {
-              inlineData: {
-                data: base64Data,
-                mimeType: 'image/jpeg',
-              },
-            },
-            {
-              text:
-                "Analizza l'immagine del Sudoku fornita. Estrai i numeri presenti e la loro posizione. " +
-                "Restituisci un oggetto JSON con il campo 'grid': un array 9x9 dove 0 rappresenta una cella " +
-                'vuota e i numeri da 1 a 9 rappresentano le cifre presenti nella foto.',
-            },
-          ],
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                grid: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.ARRAY,
-                    items: { type: Type.INTEGER },
-                  },
-                },
-              },
-              required: ['grid'],
-            },
-          },
-        })
-      );
+      const requestedTaskDescription =
+        modeToRun === 'solve'
+          ? 'Estrai la griglia 9x9 dalla foto (0 per le celle vuote) E risolvila completamente. Rispondi SOLO con JSON: {"grid":[[...9x9...]],"solvedGrid":[[...9x9...]]}.'
+          : 'Estrai la griglia 9x9 dalla foto (0 per le celle vuote) E suggerisci la prossima mossa valida. Rispondi SOLO con JSON: {"grid":[[...9x9...]],"hint":{"row":0,"col":0,"valore":1,"spiegazione":"..."}}.';
 
-      const parsed = JSON.parse(response.text);
-      const extracted = parsed?.grid;
+      const outcome = await callAiServerChain({
+        prompt: requestedTaskDescription,
+        imageBase64: base64Data,
+        mode: modeToRun,
+        onModelAttempt: (modelName) => {
+          setLoadingLabel(`Server AI (${modelName}): elaboro la foto per "${modeToRun === 'solve' ? 'Risolvi Sudoku' : 'Verifica Mossa Corretta'}"...`);
+        },
+      });
 
-      if (
-        !Array.isArray(extracted) ||
-        extracted.length !== 9 ||
-        extracted.some((r) => !Array.isArray(r) || r.length !== 9)
-      ) {
-        throw new Error('Griglia 9x9 non valida ricevuta da Gemini.');
+      const parsed = parseJsonLoose(outcome.text);
+      const rawGrid = parsed?.grid || parsed?.puzzle || outcome.payload?.grid;
+
+      if (!isValid9x9Grid(rawGrid)) {
+        throw new Error(
+          `Il server AI (${outcome.modelUsed}) non ha riconosciuto una griglia Sudoku 9x9 valida dalla foto.`
+        );
       }
 
-      const cleanGrid = extracted.map((r) =>
-        r.map((n) => (typeof n === 'number' && n >= 1 && n <= 9 ? n : 0))
-      );
+      const cleanGrid = rawGrid.map((r) => [...r]);
+      const computedSolution = isValid9x9Grid(parsed?.solvedGrid)
+        ? parsed.solvedGrid.map((r) => [...r])
+        : solveSudokuBacktracking(cleanGrid);
 
-      setGrid(cleanGrid);
+      persistCurrentToHistory(grid, 'Salvato prima di una nuova foto');
+      setSessionId(`sudoku-${Date.now()}`);
+      setInitialGrid(cloneGrid(cleanGrid));
+      setSolutionGrid(computedSolution);
+      setGrid(cloneGrid(cleanGrid));
       setHasGrid(true);
 
-      if (modeToRun === 'move') {
-        await runSuggestMove(cleanGrid);
+      if (modeToRun === 'solve') {
+        const finalSolved = computedSolution || solveSudokuBacktracking(cleanGrid);
+        if (!finalSolved) {
+          setErrorMsg(
+            `Griglia estratta dalla foto tramite ${outcome.modelUsed}, ma non risulta risolvibile. Controlla eventuali cifre errate.`
+          );
+        } else {
+          setSolvedGrid(finalSolved);
+          persistCurrentToHistory(finalSolved, `Risolto da foto (${outcome.modelUsed})`);
+        }
       } else {
-        await runSolveSudoku(cleanGrid);
+        const aiHint = parsed?.hint || outcome.payload?.hint;
+        if (
+          aiHint &&
+          typeof aiHint.row === 'number' &&
+          typeof aiHint.col === 'number' &&
+          typeof aiHint.valore === 'number'
+        ) {
+          setMoveHint({
+            row: aiHint.row,
+            col: aiHint.col,
+            valore: aiHint.valore,
+            spiegazione:
+              aiHint.spiegazione ||
+              `Mossa suggerita da ${outcome.modelUsed} per la griglia nella foto: inserisci ${aiHint.valore} in Riga ${aiHint.row + 1}, Colonna ${aiHint.col + 1}.`,
+          });
+          setHintLevel(1);
+        } else {
+          const localMove = verifyOrSuggestMoveLocal(cleanGrid, 'edit');
+          if (localMove.hint) {
+            setMoveHint(localMove.hint);
+            setHintLevel(1);
+          } else {
+            setErrorMsg(localMove.error || 'Impossibile determinare una mossa dalla griglia nella foto.');
+          }
+        }
       }
-    } catch (error) {
-      console.error(error);
-      if (isQuotaExceededError(error)) {
-        setErrorMsg(
-          'Quota giornaliera Gemini esaurita (429). Attiva "⚡ Locale ON" per continuare a testare l\'app senza limiti API.'
-        );
-      } else if (isTemporaryServerError(error)) {
-        setErrorMsg(
-          'Server Gemini temporaneamente sovraccarichi (503). Riprova tra poco o usa "⚡ Locale ON".'
-        );
-      } else {
-        setErrorMsg("Errore durante l'estrazione OCR. Controlla la foto o la chiave API nel file .env.");
-      }
+    } catch (err) {
+      console.error(err);
+      setErrorMsg(
+        err?.message ||
+          'Errore durante l’analisi della foto sul server AI. Verifica che /api/gemini sia attivo e risponda.'
+      );
     } finally {
       setLoading(false);
       setLoadingLabel('');
@@ -804,100 +1070,20 @@ export default function App() {
     const prefBlock = interaction === 'block' ? blockOverride : null;
     const activeEdited = interaction === 'edit' ? editedOverride : null;
 
-    if (localOnlyMode) {
-      const res = verifyOrSuggestMoveLocal(
-        currentGrid,
-        interaction,
-        prefCell,
-        prefBlock,
-        activeEdited
-      );
-      if (res.hint) {
-        setMoveHint(res.hint);
-        setHintLevel(res.hint.isRight !== undefined ? 3 : 1);
-      } else {
-        setMoveHint(null);
-        setErrorMsg(res.error || 'Nessuna mossa trovata.');
-      }
-      return;
-    }
+    const localRes = verifyOrSuggestMoveLocal(
+      currentGrid,
+      interaction,
+      prefCell,
+      prefBlock,
+      activeEdited
+    );
 
-    setLoading(true);
-    setLoadingLabel('Verifica della mossa in corso...');
-
-    const currentEdited =
-      activeEdited && currentGrid[activeEdited.row]?.[activeEdited.col] !== 0
-        ? {
-            row: activeEdited.row,
-            col: activeEdited.col,
-            valore: currentGrid[activeEdited.row][activeEdited.col],
-          }
-        : null;
-
-    const targetInstruction = prefBlock
-      ? `Concentrati in modo specifico sul blocco 3x3 con indice riga blocco ${prefBlock.br} (0-2) e colonna blocco ${prefBlock.bc} (0-2). `
-      : prefCell
-      ? `Concentrati in modo specifico sulla cella riga ${prefCell.row} (0-8), colonna ${prefCell.col} (0-8). Se contiene già un numero, verifica se è GIUSTA o SBAGLIATA rispetto alle regole del Sudoku e alla risolvibilità dello schema (imposta "isRight" a true se è giusta, false se è sbagliata). `
-      : currentEdited
-      ? `L'utente ha appena inserito/modificato il valore ${currentEdited.valore} in riga ${currentEdited.row} (0-8), colonna ${currentEdited.col} (0-8). Verifica se è GIUSTA o SBAGLIATA rispetto alle regole del Sudoku e alla risolvibilità dello schema (imposta "isRight" a true se è giusta, false se è sbagliata). `
-      : 'Trova LA PROSSIMA mossa più facile ed evidente da compiere. ';
-
-    try {
-      const response = await callGeminiWithRetry((modelName) =>
-        ai.models.generateContent({
-          model: modelName,
-          contents: [
-            {
-              text:
-                `Data la seguente matrice Sudoku 9x9 incompleta: ${JSON.stringify(currentGrid)}. ` +
-                targetInstruction +
-                'Restituisci un JSON con la seguente struttura: ' +
-                '{ "row": int (0-8), "col": int (0-8), "valore": int (1-9), "isRight": boolean (opzionale), "spiegazione": "Stringa con la motivazione logica in italiano" }',
-            },
-          ],
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                row: { type: Type.INTEGER },
-                col: { type: Type.INTEGER },
-                valore: { type: Type.INTEGER },
-                isRight: { type: Type.BOOLEAN },
-                spiegazione: { type: Type.STRING },
-              },
-              required: ['row', 'col', 'valore', 'spiegazione'],
-            },
-          },
-        })
-      );
-
-      const hint = JSON.parse(response.text);
-      setMoveHint(hint);
-      setHintLevel(typeof hint.isRight === 'boolean' ? 3 : 1);
-    } catch (error) {
-      console.error(error);
-      const localRes = verifyOrSuggestMoveLocal(
-        currentGrid,
-        interaction,
-        prefCell,
-        prefBlock,
-        activeEdited
-      );
-      if (localRes.hint) {
-        setMoveHint(localRes.hint);
-        setHintLevel(localRes.hint.isRight !== undefined ? 3 : 1);
-      }
-      if (isQuotaExceededError(error)) {
-        setErrorMsg(
-          'Quota giornaliera Gemini esaurita (429): verifica eseguita in locale. Attiva "⚡ Locale ON" per evitare altre chiamate API.'
-        );
-      } else if (!localRes.hint) {
-        setErrorMsg(localRes.error || 'Impossibile verificare la mossa.');
-      }
-    } finally {
-      setLoading(false);
-      setLoadingLabel('');
+    if (localRes.hint) {
+      setMoveHint(localRes.hint);
+      setHintLevel(localRes.hint.isRight !== undefined ? 3 : 1);
+    } else {
+      setMoveHint(null);
+      setErrorMsg(localRes.error || 'Nessuna mossa trovata.');
     }
   };
 
@@ -909,72 +1095,18 @@ export default function App() {
 
     const localSolution = solveSudokuBacktracking(currentGrid);
     if (localSolution) {
+      setSolutionGrid(localSolution);
       setSolvedGrid(localSolution);
+      persistCurrentToHistory(localSolution, 'Risolto');
       return;
     }
 
-    if (localOnlyMode) {
-      const conflict = hasGridConflicts(currentGrid);
-      setErrorMsg(
-        conflict
-          ? `Griglia non risolvibile: ${conflict}.`
-          : 'Griglia non risolvibile in locale: verifica eventuali cifre errate.'
-      );
-      return;
-    }
-
-    setLoading(true);
-    setLoadingLabel('Risoluzione completa del Sudoku in corso...');
-
-    try {
-      const response = await callGeminiWithRetry((modelName) =>
-        ai.models.generateContent({
-          model: modelName,
-          contents: [
-            {
-              text:
-                `Completa questa matrice Sudoku 9x9 (0 = cella vuota): ${JSON.stringify(currentGrid)}. ` +
-                'Restituisci un oggetto JSON con il campo "solvedGrid": array 9x9 completo con numeri da 1 a 9.',
-            },
-          ],
-          config: {
-            responseMimeType: 'application/json',
-            responseSchema: {
-              type: Type.OBJECT,
-              properties: {
-                solvedGrid: {
-                  type: Type.ARRAY,
-                  items: {
-                    type: Type.ARRAY,
-                    items: { type: Type.INTEGER },
-                  },
-                },
-              },
-              required: ['solvedGrid'],
-            },
-          },
-        })
-      );
-
-      const parsed = JSON.parse(response.text);
-      if (Array.isArray(parsed?.solvedGrid) && parsed.solvedGrid.length === 9) {
-        setSolvedGrid(parsed.solvedGrid);
-      } else {
-        throw new Error('Soluzione non valida.');
-      }
-    } catch (error) {
-      console.error(error);
-      if (isQuotaExceededError(error)) {
-        setErrorMsg(
-          'Quota giornaliera Gemini esaurita (429). Attiva "⚡ Locale ON" e controlla eventuali errori nella griglia.'
-        );
-      } else {
-        setErrorMsg('Impossibile risolvere la griglia. Controlla eventuali cifre errate nella griglia OCR.');
-      }
-    } finally {
-      setLoading(false);
-      setLoadingLabel('');
-    }
+    const conflict = hasGridConflicts(currentGrid);
+    setErrorMsg(
+      conflict
+        ? `Griglia non risolvibile: ${conflict}.`
+        : 'Griglia non risolvibile: verifica eventuali cifre errate.'
+    );
   };
 
   const setCellValue = (val) => {
@@ -987,6 +1119,11 @@ export default function App() {
     setMoveHint(null);
     setSolvedGrid(null);
     setErrorMsg('');
+
+    const stats = calculateAttemptStats(updated, initialGrid, solutionGrid);
+    if (stats.isCompleted) {
+      persistCurrentToHistory(updated, 'Sudoku completato!');
+    }
   };
 
   const handleSelectMode = async (mode) => {
@@ -1015,22 +1152,14 @@ export default function App() {
     if (gridInteraction === 'cell') {
       setSelectedCell(nextCell);
       setLastEditedCell(null);
-      if (localOnlyMode) {
-        applyLocalModeResult(grid, 'move', 'cell', nextCell, nextBlock, null);
-      } else {
-        runSuggestMove(grid, 'cell', nextCell, nextBlock, null);
-      }
+      runSuggestMove(grid, 'cell', nextCell, nextBlock, null);
       return;
     }
 
     if (gridInteraction === 'block') {
       setChosenBlock(nextBlock);
       setLastEditedCell(null);
-      if (localOnlyMode) {
-        applyLocalModeResult(grid, 'move', 'block', nextCell, nextBlock, null);
-      } else {
-        runSuggestMove(grid, 'block', nextCell, nextBlock, null);
-      }
+      runSuggestMove(grid, 'block', nextCell, nextBlock, null);
     }
   };
 
@@ -1040,15 +1169,12 @@ export default function App() {
     setGridInteraction('block');
     setLastEditedCell(null);
     if (hasGrid) {
-      if (localOnlyMode) {
-        applyLocalModeResult(grid, 'move', 'block', selectedCell, nextBlock, null);
-      } else {
-        runSuggestMove(grid, 'block', selectedCell, nextBlock, null);
-      }
+      runSuggestMove(grid, 'block', selectedCell, nextBlock, null);
     }
   };
 
   const resetAll = () => {
+    persistCurrentToHistory(grid, 'Salvato prima del reset');
     Speech.stop?.();
     setIsSpeaking(false);
     setImage(null);
@@ -1076,13 +1202,105 @@ export default function App() {
       return 'Griglia completata: i numeri in viola scuro erano già presenti, quelli in viola chiaro sono stati inseriti.';
     }
     if (gridInteraction === 'edit') {
-      return 'Tocca una cella, inserisci un numero con il tastierino e poi premi "Verifica Mossa Corretta" per sapere se è giusta.';
+      return 'Verde = numero giusto, Rosso = numero sbagliato. Tocca una cella, inserisci un numero e premi "Verifica Mossa Corretta".';
     }
     if (gridInteraction === 'cell') {
-      return 'Tocca una cella per verificare il valore inserito o chiedere la mossa corretta su quella cella con il tutor logico.';
+      return 'Tocca una cella per verificare il valore inserito o chiedere la mossa corretta su quella cella.';
     }
     return `Blocco attivo: (${chosenBlock.br + 1},${chosenBlock.bc + 1}). Tocca un altro blocco qui sopra o una cella nel blocco desiderato.`;
   };
+
+  const renderColoredBoard = (
+    boardToRender,
+    initBoard,
+    solBoard,
+    { interactive = true, allowHintHighlight = true } = {}
+  ) => (
+    <View style={styles.board}>
+      {boardToRender.map((rowArr, rIdx) => (
+        <View key={rIdx} style={styles.boardRow}>
+          {rowArr.map((cellVal, cIdx) => {
+            const isOriginal = initBoard?.[rIdx]?.[cIdx] !== 0;
+            const userCorrectness =
+              !isOriginal && cellVal !== 0
+                ? isUserCellCorrect(rIdx, cIdx, boardToRender, initBoard, solBoard)
+                : null;
+
+            const isRightUserCell = userCorrectness === true;
+            const isWrongUserCell = userCorrectness === false;
+            const isAiFilled = Boolean(solvedGrid) && interactive && !isOriginal;
+            const isSelected = interactive && selectedCell?.row === rIdx && selectedCell?.col === cIdx;
+
+            const isHintCell =
+              allowHintHighlight && hasActiveHint && moveHint.row === rIdx && moveHint.col === cIdx;
+            const isHintBlock =
+              allowHintHighlight &&
+              hasActiveHint &&
+              isSameBlock(rIdx, cIdx, moveHint.row, moveHint.col);
+
+            const highlightBlock = allowHintHighlight
+              ? hasActiveHint
+                ? isHintBlock && hintLevel >= 1
+                : interactive &&
+                  !solvedGrid &&
+                  gridInteraction === 'block' &&
+                  Math.floor(rIdx / 3) === chosenBlock.br &&
+                  Math.floor(cIdx / 3) === chosenBlock.bc
+              : false;
+
+            const highlightCell = allowHintHighlight && hasActiveHint && isHintCell && hintLevel >= 2;
+            const revealValue =
+              allowHintHighlight &&
+              hasActiveHint &&
+              isHintCell &&
+              hintLevel >= 3 &&
+              (grid[rIdx][cIdx] === 0 || moveHint.isRight === false);
+
+            const displayNumber =
+              solvedGrid && interactive
+                ? cellVal
+                : revealValue && moveHint.valore
+                ? moveHint.valore
+                : cellVal !== 0
+                ? cellVal
+                : '';
+
+            return (
+              <TouchableOpacity
+                key={cIdx}
+                disabled={!interactive}
+                style={[
+                  styles.cell,
+                  cIdx % 3 === 2 && cIdx !== 8 && styles.cellRightThick,
+                  rIdx % 3 === 2 && rIdx !== 8 && styles.cellBottomThick,
+                  isRightUserCell && styles.cellRightGreen,
+                  isWrongUserCell && styles.cellWrongRed,
+                  !isRightUserCell && !isWrongUserCell && highlightBlock && styles.cellBlockHint,
+                  !isRightUserCell && !isWrongUserCell && highlightCell && styles.cellTargetHint,
+                  !isRightUserCell && !isWrongUserCell && isSelected && styles.cellSelected,
+                  !isRightUserCell && !isWrongUserCell && isAiFilled && styles.cellAiSolved,
+                ]}
+                onPress={() => interactive && handlePressGridCell(rIdx, cIdx)}
+              >
+                <Text
+                  style={[
+                    styles.cellText,
+                    isOriginal && styles.cellTextOriginal,
+                    isRightUserCell && styles.cellTextRightGreen,
+                    isWrongUserCell && styles.cellTextWrongRed,
+                    !isRightUserCell && !isWrongUserCell && isAiFilled && styles.cellTextAi,
+                    revealValue && styles.cellTextHintVal,
+                  ]}
+                >
+                  {displayNumber}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+      ))}
+    </View>
+  );
 
   return (
     <SafeAreaProvider>
@@ -1093,7 +1311,7 @@ export default function App() {
               <View style={styles.headerTextCol}>
                 <Text style={styles.title}>AI Sudoku Vision & Tutor</Text>
                 <Text style={styles.subtitle}>
-                  Scegli cosa fare prima di caricare o scattare la foto
+                  Foto → Server AI (3.5 → 3.6 → 3.8) • Cronologia Permanente
                 </Text>
               </View>
 
@@ -1104,398 +1322,455 @@ export default function App() {
             </View>
           </View>
 
-          <View style={styles.modeCard}>
-            <Text style={styles.modeLabel}>1. Modalità preimpostata e motore:</Text>
-            <View style={styles.modeRow}>
-              <TouchableOpacity
-                style={[styles.modePill, selectedMode === 'move' && styles.modePillActive]}
-                onPress={() => handleSelectMode('move')}
-              >
-                <Text style={[styles.modePillText, selectedMode === 'move' && styles.modePillTextActive]}>
-                  ✅ Verifica Mossa Corretta
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={[styles.modePill, selectedMode === 'solve' && styles.modePillActive]}
-                onPress={() => handleSelectMode('solve')}
-              >
-                <Text style={[styles.modePillText, selectedMode === 'solve' && styles.modePillTextActive]}>
-                  🧩 Risolvi Sudoku
-                </Text>
-              </TouchableOpacity>
-
-              <TouchableOpacity
-                style={[styles.modePill, localOnlyMode && styles.modePillLocal]}
-                onPress={() => {
-                  setLocalOnlyMode((prev) => {
-                    const next = !prev;
-                    if (next) setImage(null);
-                    setErrorMsg('');
-                    return next;
-                  });
-                }}
-              >
-                <Text style={[styles.modePillText, localOnlyMode && styles.modePillTextActive]}>
-                  {localOnlyMode ? '⚡ Locale ON' : '🌐 Gemini API'}
-                </Text>
-              </TouchableOpacity>
-            </View>
-          </View>
-
-          <View style={styles.buttonGroup}>
+          <View style={styles.sectionSwitchRow}>
             <TouchableOpacity
-              style={[styles.primaryButton, localOnlyMode && styles.buttonDisabled]}
-              disabled={localOnlyMode}
-              onPress={takePhotoWithCamera}
+              style={[styles.sectionSwitchBtn, activeSection === 'play' && styles.sectionSwitchActive]}
+              onPress={() => setActiveSection('play')}
             >
-              <Text style={styles.primaryButtonText}>
-                📷 {Platform.OS === 'web' ? 'Scatta Foto (Webcam)' : 'Scatta Foto'} (
-                {selectedMode === 'move' ? 'Mossa' : 'Risolvi'})
+              <Text
+                style={[
+                  styles.sectionSwitchText,
+                  activeSection === 'play' && styles.sectionSwitchTextActive,
+                ]}
+              >
+                🧩 Gioca & Tutor
               </Text>
             </TouchableOpacity>
 
             <TouchableOpacity
-              style={[styles.secondaryButton, localOnlyMode && styles.buttonDisabled]}
-              disabled={localOnlyMode}
-              onPress={pickImageFromGallery}
+              style={[
+                styles.sectionSwitchBtn,
+                activeSection === 'history' && styles.sectionSwitchActive,
+              ]}
+              onPress={() => {
+                persistCurrentToHistory(grid, 'Salvato aprendo la cronologia');
+                setActiveSection('history');
+              }}
             >
-              <Text style={styles.secondaryButtonText}>
-                🖼️ Scegli da Galleria ({selectedMode === 'move' ? 'Mossa' : 'Risolvi'})
-              </Text>
-            </TouchableOpacity>
-
-            {localOnlyMode && (
-              <Text style={styles.photoDisabledNote}>
-                Scatta Foto e Scegli da Galleria sono attivi solo con 🌐 Gemini API.
-              </Text>
-            )}
-
-            <TouchableOpacity style={styles.demoButton} onPress={() => loadSampleSudoku(selectedMode)}>
-              <Text style={styles.demoButtonText}>
-                🧪 Carica Sudoku di Prova
+              <Text
+                style={[
+                  styles.sectionSwitchText,
+                  activeSection === 'history' && styles.sectionSwitchTextActive,
+                ]}
+              >
+                📊 Cronologia ({history.length})
               </Text>
             </TouchableOpacity>
           </View>
 
-          {image && !localOnlyMode && (
-            <View style={styles.imageCard}>
-              <View style={styles.overlayWrapper}>
-                <Image source={{ uri: image }} style={styles.previewImage} />
-
-                {showOverlay && hasGrid && hasOverlayNumbers && (
-                  <View style={styles.overlayGrid}>
-                    {Array.from({ length: 9 }).map((_, rIdx) => (
-                      <View key={rIdx} style={styles.overlayRow}>
-                        {Array.from({ length: 9 }).map((__, cIdx) => {
-                          const wasEmpty = grid[rIdx][cIdx] === 0;
-                          const isSingleHint =
-                            hasActiveHint &&
-                            hintLevel >= 3 &&
-                            moveHint.row === rIdx &&
-                            moveHint.col === cIdx;
-
-                          const overlayNum = solvedGrid
-                            ? wasEmpty
-                              ? solvedGrid[rIdx][cIdx]
-                              : ''
-                            : isSingleHint
-                            ? moveHint.valore
-                            : '';
-
-                          return (
-                            <View key={cIdx} style={styles.overlayCell}>
-                              {overlayNum !== '' ? (
-                                <View style={styles.overlayBadge}>
-                                  <Text style={styles.overlayNumText}>{overlayNum}</Text>
-                                </View>
-                              ) : null}
-                            </View>
-                          );
-                        })}
-                      </View>
-                    ))}
-                  </View>
-                )}
-              </View>
-
-              <View style={styles.imageActionsRow}>
-                {hasGrid && (
+          {activeSection === 'play' ? (
+            <>
+              <View style={styles.modeCard}>
+                <Text style={styles.modeLabel}>1. Cosa vuoi che faccia il server AI sulla foto:</Text>
+                <View style={styles.modeRow}>
                   <TouchableOpacity
-                    style={styles.overlayToggleBtn}
-                    onPress={() => setShowOverlay((prev) => !prev)}
-                  >
-                    <Text style={styles.overlayToggleText}>
-                      {showOverlay ? '👁️ Nascondi Overlay AR' : '👁️ Mostra Overlay AR'}
-                    </Text>
-                  </TouchableOpacity>
-                )}
-
-                <TouchableOpacity style={styles.resetBtn} onPress={resetAll}>
-                  <Text style={styles.resetBtnText}>↺ Nuova Foto</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          )}
-
-          {loading && (
-            <View style={styles.loadingCard}>
-              <ActivityIndicator size="large" color="#6b21a8" />
-              <Text style={styles.loadingText}>{loadingLabel || 'Elaborazione AI in corso...'}</Text>
-            </View>
-          )}
-
-          {errorMsg ? (
-            <View style={styles.errorCard}>
-              <Text style={styles.errorText}>{errorMsg}</Text>
-            </View>
-          ) : null}
-
-          {hasGrid && (
-            <View style={styles.gridCard}>
-              <Text style={styles.sectionTitle}>
-                {solvedGrid ? 'Griglia Completata' : 'Griglia 9x9 Interattiva'}
-              </Text>
-
-              {!solvedGrid && (
-                <View style={styles.interactionBar}>
-                  {[
-                    { key: 'edit', label: '✏️ Correggi Cella' },
-                    { key: 'cell', label: '📍 Verifica Cella' },
-                    { key: 'block', label: '⬜ Verifica Blocco' },
-                  ].map((tab) => (
-                    <TouchableOpacity
-                      key={tab.key}
-                      style={[
-                        styles.interactionTab,
-                        gridInteraction === tab.key && styles.interactionTabActive,
-                      ]}
-                      onPress={() => {
-                        setGridInteraction(tab.key);
-                        setLastEditedCell(null);
-                        setMoveHint(null);
-                        setErrorMsg('');
-                      }}
-                    >
-                      <Text
-                        style={[
-                          styles.interactionTabText,
-                          gridInteraction === tab.key && styles.interactionTabTextActive,
-                        ]}
-                      >
-                        {tab.label}
-                      </Text>
-                    </TouchableOpacity>
-                  ))}
-                </View>
-              )}
-
-              {!solvedGrid && gridInteraction === 'block' && (
-                <View style={styles.blockSelectorGrid}>
-                  {[0, 1, 2].map((br) => (
-                    <View key={br} style={styles.blockSelectorRow}>
-                      {[0, 1, 2].map((bc) => {
-                        const active = chosenBlock.br === br && chosenBlock.bc === bc;
-                        return (
-                          <TouchableOpacity
-                            key={bc}
-                            style={[styles.blockBtn, active && styles.blockBtnActive]}
-                            onPress={() => handleSelectBlockButton(br, bc)}
-                          >
-                            <Text style={[styles.blockBtnText, active && styles.blockBtnTextActive]}>
-                              Blocco ({br + 1},{bc + 1})
-                            </Text>
-                          </TouchableOpacity>
-                        );
-                      })}
-                    </View>
-                  ))}
-                </View>
-              )}
-
-              <Text style={styles.interactionHelp}>{getInteractionHelpText()}</Text>
-
-              <View style={styles.board}>
-                {activeGrid.map((rowArr, rIdx) => (
-                  <View key={rIdx} style={styles.boardRow}>
-                    {rowArr.map((cellVal, cIdx) => {
-                      const isOriginal = grid[rIdx][cIdx] !== 0;
-                      const isAiFilled = Boolean(solvedGrid) && !isOriginal;
-                      const isSelected = selectedCell?.row === rIdx && selectedCell?.col === cIdx;
-
-                      const isHintCell =
-                        hasActiveHint && moveHint.row === rIdx && moveHint.col === cIdx;
-                      const isHintBlock =
-                        hasActiveHint && isSameBlock(rIdx, cIdx, moveHint.row, moveHint.col);
-
-                      const highlightBlock = hasActiveHint
-                        ? isHintBlock && hintLevel >= 1
-                        : !solvedGrid &&
-                          gridInteraction === 'block' &&
-                          Math.floor(rIdx / 3) === chosenBlock.br &&
-                          Math.floor(cIdx / 3) === chosenBlock.bc;
-
-                      const highlightCell = hasActiveHint && isHintCell && hintLevel >= 2;
-                      const revealValue =
-                        hasActiveHint &&
-                        isHintCell &&
-                        hintLevel >= 3 &&
-                        (grid[rIdx][cIdx] === 0 || moveHint.isRight === false);
-
-                      const displayNumber = solvedGrid
-                        ? cellVal
-                        : revealValue && moveHint.valore
-                        ? moveHint.valore
-                        : cellVal !== 0
-                        ? cellVal
-                        : '';
-
-                      return (
-                        <TouchableOpacity
-                          key={cIdx}
-                          style={[
-                            styles.cell,
-                            cIdx % 3 === 2 && cIdx !== 8 && styles.cellRightThick,
-                            rIdx % 3 === 2 && rIdx !== 8 && styles.cellBottomThick,
-                            highlightBlock && styles.cellBlockHint,
-                            highlightCell && styles.cellTargetHint,
-                            !solvedGrid && isSelected && styles.cellSelected,
-                            isAiFilled && styles.cellAiSolved,
-                          ]}
-                          onPress={() => handlePressGridCell(rIdx, cIdx)}
-                        >
-                          <Text
-                            style={[
-                              styles.cellText,
-                              isOriginal && styles.cellTextOriginal,
-                              isAiFilled && styles.cellTextAi,
-                              revealValue && styles.cellTextHintVal,
-                            ]}
-                          >
-                            {displayNumber}
-                          </Text>
-                        </TouchableOpacity>
-                      );
-                    })}
-                  </View>
-                ))}
-              </View>
-
-              {!solvedGrid && gridInteraction === 'edit' && selectedCell && (
-                <View style={styles.keypad}>
-                  <Text style={styles.keypadTitle}>
-                    Cella R{selectedCell.row + 1} · C{selectedCell.col + 1} (attuale:{' '}
-                    {grid[selectedCell.row][selectedCell.col] || 'vuota'}):
-                  </Text>
-                  <View style={styles.keypadRow}>
-                    {[1, 2, 3, 4, 5, 6, 7, 8, 9, 0].map((num) => (
-                      <TouchableOpacity
-                        key={num}
-                        style={[styles.keyBtn, num === 0 && styles.keyBtnClear]}
-                        onPress={() => setCellValue(num)}
-                      >
-                        <Text style={styles.keyText}>{num === 0 ? '✕' : num}</Text>
-                      </TouchableOpacity>
-                    ))}
-                  </View>
-                </View>
-              )}
-
-              <View style={styles.actionRow}>
-                <TouchableOpacity
-                  style={styles.actionHalfPrimary}
-                  onPress={() => runSuggestMove(grid)}
-                >
-                  <Text style={styles.actionHalfPrimaryText}>✅ Verifica Mossa Corretta</Text>
-                </TouchableOpacity>
-
-                <TouchableOpacity
-                  style={styles.actionHalfSecondary}
-                  onPress={() => runSolveSudoku(grid)}
-                >
-                  <Text style={styles.actionHalfSecondaryText}>🧩 Risolvi Sudoku</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          )}
-
-          {hasActiveHint && (
-            <View style={styles.hintCard}>
-              <View style={styles.hintHeaderRow}>
-                <Text style={styles.sectionTitle}>Tutor Logico — Hint Progressivi</Text>
-
-                {hintLevel >= 3 && (
-                  <TouchableOpacity
-                    style={styles.speechBtn}
-                    onPress={() => toggleSpeakExplanation(moveHint.spiegazione)}
-                  >
-                    <Text style={styles.speechBtnText}>
-                      {isSpeaking ? '⏹ Stop Voce' : '🔊 Ascolta'}
-                    </Text>
-                  </TouchableOpacity>
-                )}
-              </View>
-
-              {typeof moveHint.isRight === 'boolean' && (
-                <View
-                  style={[
-                    styles.verdictBadge,
-                    moveHint.isRight ? styles.verdictRight : styles.verdictWrong,
-                  ]}
-                >
-                  <Text style={styles.verdictText}>
-                    {moveHint.isRight
-                      ? '✅ Mossa giusta! Il numero inserito è corretto.'
-                      : '❌ Mossa sbagliata: controlla il valore corretto.'}
-                  </Text>
-                </View>
-              )}
-
-              <View style={styles.hintStepsRow}>
-                {[
-                  { lvl: 1, label: '1. Blocco' },
-                  { lvl: 2, label: '2. Cella' },
-                  { lvl: 3, label: '3. Valore & Logica' },
-                ].map((step) => (
-                  <TouchableOpacity
-                    key={step.lvl}
-                    style={[styles.stepPill, hintLevel === step.lvl && styles.stepPillActive]}
-                    onPress={() => setHintLevel(step.lvl)}
+                    style={[styles.modePill, selectedMode === 'move' && styles.modePillActive]}
+                    onPress={() => handleSelectMode('move')}
                   >
                     <Text
                       style={[
-                        styles.stepPillText,
-                        hintLevel === step.lvl && styles.stepPillTextActive,
+                        styles.modePillText,
+                        selectedMode === 'move' && styles.modePillTextActive,
                       ]}
                     >
-                      {step.label}
+                      ✅ Verifica Mossa Corretta
                     </Text>
                   </TouchableOpacity>
-                ))}
+
+                  <TouchableOpacity
+                    style={[styles.modePill, selectedMode === 'solve' && styles.modePillActive]}
+                    onPress={() => handleSelectMode('solve')}
+                  >
+                    <Text
+                      style={[
+                        styles.modePillText,
+                        selectedMode === 'solve' && styles.modePillTextActive,
+                      ]}
+                    >
+                      🧩 Risolvi Sudoku
+                    </Text>
+                  </TouchableOpacity>
+                </View>
               </View>
 
-              {hintLevel >= 1 && (
-                <Text style={styles.hintLine}>
-                  • <Text style={styles.bold}>Blocco 3x3:</Text> Riga{' '}
-                  {Math.floor(moveHint.row / 3) * 3 + 1}–{Math.floor(moveHint.row / 3) * 3 + 3}, Colonna{' '}
-                  {Math.floor(moveHint.col / 3) * 3 + 1}–{Math.floor(moveHint.col / 3) * 3 + 3}
-                </Text>
+              <View style={styles.buttonGroup}>
+                <TouchableOpacity style={styles.primaryButton} onPress={takePhotoWithCamera}>
+                  <Text style={styles.primaryButtonText}>
+                    📷 {Platform.OS === 'web' ? 'Scatta Foto (Webcam)' : 'Scatta Foto'} (
+                    {selectedMode === 'move' ? 'Mossa' : 'Risolvi'})
+                  </Text>
+                </TouchableOpacity>
+
+                <TouchableOpacity style={styles.secondaryButton} onPress={pickImageFromGallery}>
+                  <Text style={styles.secondaryButtonText}>
+                    🖼️ Scegli da Galleria ({selectedMode === 'move' ? 'Mossa' : 'Risolvi'})
+                  </Text>
+                </TouchableOpacity>
+
+                <View style={styles.actionRow}>
+                  <TouchableOpacity
+                    style={styles.demoButtonHalf}
+                    onPress={() => loadSampleSudoku(selectedMode)}
+                  >
+                    <Text style={styles.demoButtonText}>🧪 Sudoku di Prova</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.randomButtonHalf}
+                    onPress={() => generateRandomSudokuAction(selectedMode)}
+                  >
+                    <Text style={styles.randomButtonText}>🎲 Sudoku Random</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              {image && (
+                <View style={styles.imageCard}>
+                  <View style={styles.overlayWrapper}>
+                    <Image source={{ uri: image }} style={styles.previewImage} />
+
+                    {showOverlay && hasGrid && hasOverlayNumbers && (
+                      <View style={styles.overlayGrid}>
+                        {Array.from({ length: 9 }).map((_, rIdx) => (
+                          <View key={rIdx} style={styles.overlayRow}>
+                            {Array.from({ length: 9 }).map((__, cIdx) => {
+                              const wasEmpty = grid[rIdx][cIdx] === 0;
+                              const isSingleHint =
+                                hasActiveHint &&
+                                hintLevel >= 3 &&
+                                moveHint.row === rIdx &&
+                                moveHint.col === cIdx;
+
+                              const overlayNum = solvedGrid
+                                ? wasEmpty
+                                  ? solvedGrid[rIdx][cIdx]
+                                  : ''
+                                : isSingleHint
+                                ? moveHint.valore
+                                : '';
+
+                              return (
+                                <View key={cIdx} style={styles.overlayCell}>
+                                  {overlayNum !== '' ? (
+                                    <View style={styles.overlayBadge}>
+                                      <Text style={styles.overlayNumText}>{overlayNum}</Text>
+                                    </View>
+                                  ) : null}
+                                </View>
+                              );
+                            })}
+                          </View>
+                        ))}
+                      </View>
+                    )}
+                  </View>
+
+                  <View style={styles.imageActionsRow}>
+                    {hasGrid && (
+                      <TouchableOpacity
+                        style={styles.overlayToggleBtn}
+                        onPress={() => setShowOverlay((prev) => !prev)}
+                      >
+                        <Text style={styles.overlayToggleText}>
+                          {showOverlay ? '👁️ Nascondi Overlay AR' : '👁️ Mostra Overlay AR'}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+
+                    <TouchableOpacity style={styles.resetBtn} onPress={resetAll}>
+                      <Text style={styles.resetBtnText}>↺ Nuova Foto</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
               )}
 
-              {hintLevel >= 2 && (
-                <Text style={styles.hintLine}>
-                  • <Text style={styles.bold}>Cella target:</Text> Riga {moveHint.row + 1}, Colonna{' '}
-                  {moveHint.col + 1}
-                </Text>
+              {loading && (
+                <View style={styles.loadingCard}>
+                  <ActivityIndicator size="large" color="#6b21a8" />
+                  <Text style={styles.loadingText}>
+                    {loadingLabel || 'Elaborazione in corso...'}
+                  </Text>
+                </View>
               )}
 
-              {hintLevel >= 3 && (
-                <>
-                  {moveHint.valore ? (
-                    <Text style={styles.hintValueBadge}>Valore suggerito: {moveHint.valore}</Text>
-                  ) : null}
-                  <Text style={styles.hintExplanation}>{moveHint.spiegazione}</Text>
-                </>
+              {errorMsg ? (
+                <View style={styles.errorCard}>
+                  <Text style={styles.errorText}>{errorMsg}</Text>
+                </View>
+              ) : null}
+
+              {hasGrid && (
+                <View style={styles.gridCard}>
+                  <Text style={styles.sectionTitle}>
+                    {solvedGrid ? 'Griglia Completata' : 'Griglia 9x9 Interattiva'}
+                  </Text>
+
+                  <View style={styles.liveStatsBanner}>
+                    <Text style={styles.statRightText}>✅ Giusti: {currentStats.rightCount}</Text>
+                    <Text style={styles.statWrongText}>❌ Sbagliati: {currentStats.wrongCount}</Text>
+                    <Text style={styles.statPctText}>📈 {currentStats.accuracyPct}%</Text>
+                  </View>
+
+                  {!solvedGrid && (
+                    <View style={styles.interactionBar}>
+                      {[
+                        { key: 'edit', label: '✏️ Correggi Cella' },
+                        { key: 'cell', label: '📍 Verifica Cella' },
+                        { key: 'block', label: '⬜ Verifica Blocco' },
+                      ].map((tab) => (
+                        <TouchableOpacity
+                          key={tab.key}
+                          style={[
+                            styles.interactionTab,
+                            gridInteraction === tab.key && styles.interactionTabActive,
+                          ]}
+                          onPress={() => {
+                            setGridInteraction(tab.key);
+                            setLastEditedCell(null);
+                            setMoveHint(null);
+                            setErrorMsg('');
+                          }}
+                        >
+                          <Text
+                            style={[
+                              styles.interactionTabText,
+                              gridInteraction === tab.key && styles.interactionTabTextActive,
+                            ]}
+                          >
+                            {tab.label}
+                          </Text>
+                        </TouchableOpacity>
+                      ))}
+                    </View>
+                  )}
+
+                  {!solvedGrid && gridInteraction === 'block' && (
+                    <View style={styles.blockSelectorGrid}>
+                      {[0, 1, 2].map((br) => (
+                        <View key={br} style={styles.blockSelectorRow}>
+                          {[0, 1, 2].map((bc) => {
+                            const active = chosenBlock.br === br && chosenBlock.bc === bc;
+                            return (
+                              <TouchableOpacity
+                                key={bc}
+                                style={[styles.blockBtn, active && styles.blockBtnActive]}
+                                onPress={() => handleSelectBlockButton(br, bc)}
+                              >
+                                <Text
+                                  style={[
+                                    styles.blockBtnText,
+                                    active && styles.blockBtnTextActive,
+                                  ]}
+                                >
+                                  Blocco ({br + 1},{bc + 1})
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
+                      ))}
+                    </View>
+                  )}
+
+                  <Text style={styles.interactionHelp}>{getInteractionHelpText()}</Text>
+
+                  {renderColoredBoard(activeGrid, initialGrid, solutionGrid, {
+                    interactive: true,
+                    allowHintHighlight: true,
+                  })}
+
+                  {!solvedGrid && gridInteraction === 'edit' && selectedCell && (
+                    <View style={styles.keypad}>
+                      <Text style={styles.keypadTitle}>
+                        Cella R{selectedCell.row + 1} · C{selectedCell.col + 1} (attuale:{' '}
+                        {grid[selectedCell.row][selectedCell.col] || 'vuota'}):
+                      </Text>
+                      <View style={styles.keypadRow}>
+                        {[1, 2, 3, 4, 5, 6, 7, 8, 9, 0].map((num) => (
+                          <TouchableOpacity
+                            key={num}
+                            style={[styles.keyBtn, num === 0 && styles.keyBtnClear]}
+                            onPress={() => setCellValue(num)}
+                          >
+                            <Text style={styles.keyText}>{num === 0 ? '✕' : num}</Text>
+                          </TouchableOpacity>
+                        ))}
+                      </View>
+                    </View>
+                  )}
+
+                  <View style={styles.actionRow}>
+                    <TouchableOpacity
+                      style={styles.actionHalfPrimary}
+                      onPress={() => runSuggestMove(grid)}
+                    >
+                      <Text style={styles.actionHalfPrimaryText}>✅ Verifica Mossa Corretta</Text>
+                    </TouchableOpacity>
+
+                    <TouchableOpacity
+                      style={styles.actionHalfSecondary}
+                      onPress={() => {
+                        persistCurrentToHistory(grid, 'Salvato manualmente in cronologia');
+                        Alert.alert(
+                          'Cronologia aggiornata',
+                          `Salvato in modo permanente: ${currentStats.rightCount} giusti, ${currentStats.wrongCount} sbagliati (${currentStats.accuracyPct}%).`
+                        );
+                      }}
+                    >
+                      <Text style={styles.actionHalfSecondaryText}>💾 Salva Storico</Text>
+                    </TouchableOpacity>
+                  </View>
+
+                  <TouchableOpacity
+                    style={styles.solveFullBtn}
+                    onPress={() => runSolveSudoku(grid)}
+                  >
+                    <Text style={styles.solveFullBtnText}>🧩 Risolvi Sudoku Completo</Text>
+                  </TouchableOpacity>
+                </View>
+              )}
+
+              {hasActiveHint && (
+                <View style={styles.hintCard}>
+                  <View style={styles.hintHeaderRow}>
+                    <Text style={styles.sectionTitle}>Tutor Logico — Hint Progressivi</Text>
+
+                    {hintLevel >= 3 && (
+                      <TouchableOpacity
+                        style={styles.speechBtn}
+                        onPress={() => toggleSpeakExplanation(moveHint.spiegazione)}
+                      >
+                        <Text style={styles.speechBtnText}>
+                          {isSpeaking ? '⏹ Stop Voce' : '🔊 Ascolta'}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+
+                  {typeof moveHint.isRight === 'boolean' && (
+                    <View
+                      style={[
+                        styles.verdictBadge,
+                        moveHint.isRight ? styles.verdictRight : styles.verdictWrong,
+                      ]}
+                    >
+                      <Text style={styles.verdictText}>
+                        {moveHint.isRight
+                          ? '✅ Mossa giusta! Il numero inserito è corretto.'
+                          : '❌ Mossa sbagliata: controlla il valore corretto.'}
+                      </Text>
+                    </View>
+                  )}
+
+                  <View style={styles.hintStepsRow}>
+                    {[
+                      { lvl: 1, label: '1. Blocco' },
+                      { lvl: 2, label: '2. Cella' },
+                      { lvl: 3, label: '3. Valore & Logica' },
+                    ].map((step) => (
+                      <TouchableOpacity
+                        key={step.lvl}
+                        style={[styles.stepPill, hintLevel === step.lvl && styles.stepPillActive]}
+                        onPress={() => setHintLevel(step.lvl)}
+                      >
+                        <Text
+                          style={[
+                            styles.stepPillText,
+                            hintLevel === step.lvl && styles.stepPillTextActive,
+                          ]}
+                        >
+                          {step.label}
+                        </Text>
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+
+                  {hintLevel >= 1 && (
+                    <Text style={styles.hintLine}>
+                      • <Text style={styles.bold}>Blocco 3x3:</Text> Riga{' '}
+                      {Math.floor(moveHint.row / 3) * 3 + 1}–{Math.floor(moveHint.row / 3) * 3 + 3},
+                      Colonna {Math.floor(moveHint.col / 3) * 3 + 1}–
+                      {Math.floor(moveHint.col / 3) * 3 + 3}
+                    </Text>
+                  )}
+
+                  {hintLevel >= 2 && (
+                    <Text style={styles.hintLine}>
+                      • <Text style={styles.bold}>Cella target:</Text> Riga {moveHint.row + 1},
+                      Colonna {moveHint.col + 1}
+                    </Text>
+                  )}
+
+                  {hintLevel >= 3 && (
+                    <>
+                      {moveHint.valore ? (
+                        <Text style={styles.hintValueBadge}>Valore suggerito: {moveHint.valore}</Text>
+                      ) : null}
+                      <Text style={styles.hintExplanation}>{moveHint.spiegazione}</Text>
+                    </>
+                  )}
+                </View>
+              )}
+            </>
+          ) : (
+            <View style={styles.historyContainerCard}>
+              <Text style={styles.sectionTitle}>
+                Cronologia Permanente Sudoku (Completati e Incompleti)
+              </Text>
+              <Text style={styles.interactionHelp}>
+                I dati restano salvati anche dopo la chiusura della web app. Tocca un Sudoku per rivedere le caselle giuste in verde, quelle sbagliate in rosso e le statistiche.
+              </Text>
+
+              {history.length === 0 ? (
+                <Text style={styles.emptyHistoryText}>
+                  Nessun Sudoku registrato ancora. Inserisci almeno un numero nella griglia per salvarlo automaticamente nella cronologia permanente.
+                </Text>
+              ) : (
+                history.map((item) => {
+                  const isSelected = selectedHistoryId === item.id;
+                  return (
+                    <TouchableOpacity
+                      key={item.id}
+                      style={[styles.historyEntryCard, isSelected && styles.historyEntrySelected]}
+                      onPress={() => setSelectedHistoryId(isSelected ? null : item.id)}
+                    >
+                      <View style={styles.historyTopRow}>
+                        <Text style={styles.historyStatusBadge}>
+                          {item.status === 'Completato' ? '🏁 Completato' : '⏳ Incompleto'} •{' '}
+                          {item.savedAt}
+                        </Text>
+                        <Text style={styles.statPctText}>{item.accuracyPct}%</Text>
+                      </View>
+
+                      <View style={styles.liveStatsBanner}>
+                        <Text style={styles.statRightText}>Giusti: {item.rightCount}</Text>
+                        <Text style={styles.statWrongText}>Sbagliati: {item.wrongCount}</Text>
+                        <Text style={styles.statPctText}>Precisione: {item.accuracyPct}%</Text>
+                      </View>
+
+                      {item.note ? <Text style={styles.historyNote}>{item.note}</Text> : null}
+                    </TouchableOpacity>
+                  );
+                })
+              )}
+
+              {selectedHistoryItem && (
+                <View style={styles.historyDetailBox}>
+                  <Text style={styles.sectionTitle}>
+                    Dettaglio Griglia ({selectedHistoryItem.status}) — {selectedHistoryItem.accuracyPct}%
+                  </Text>
+                  <Text style={styles.historyDetailSummary}>
+                    Numeri giusti: {selectedHistoryItem.rightCount} • Numeri sbagliati:{' '}
+                    {selectedHistoryItem.wrongCount} • Percentuale: {selectedHistoryItem.accuracyPct}%
+                  </Text>
+
+                  {renderColoredBoard(
+                    selectedHistoryItem.userGrid,
+                    selectedHistoryItem.initialGrid,
+                    selectedHistoryItem.solutionGrid,
+                    { interactive: false, allowHintHighlight: false }
+                  )}
+                </View>
               )}
             </View>
           )}
@@ -1533,7 +1808,10 @@ export default function App() {
 
                 <View style={styles.webcamActions}>
                   {!webcamError && (
-                    <TouchableOpacity style={styles.webcamCaptureBtn} onPress={captureFromWebWebcam}>
+                    <TouchableOpacity
+                      style={styles.webcamCaptureBtn}
+                      onPress={captureFromWebWebcam}
+                    >
                       <Text style={styles.webcamCaptureText}>📸 Cattura Foto</Text>
                     </TouchableOpacity>
                   )}
@@ -1566,7 +1844,7 @@ const styles = StyleSheet.create({
     paddingVertical: 20,
     paddingHorizontal: 18,
     borderRadius: 20,
-    marginBottom: 16,
+    marginBottom: 14,
     elevation: 5,
   },
   headerTopRow: {
@@ -1606,6 +1884,33 @@ const styles = StyleSheet.create({
     marginTop: 2,
     textAlign: 'center',
   },
+  sectionSwitchRow: {
+    width: '100%',
+    flexDirection: 'row',
+    gap: 8,
+    marginBottom: 14,
+  },
+  sectionSwitchBtn: {
+    flex: 1,
+    paddingVertical: 11,
+    borderRadius: 14,
+    backgroundColor: '#ffffff',
+    borderWidth: 1.5,
+    borderColor: '#d8b4fe',
+    alignItems: 'center',
+  },
+  sectionSwitchActive: {
+    backgroundColor: '#581c87',
+    borderColor: '#4c1d95',
+  },
+  sectionSwitchText: {
+    fontWeight: '700',
+    fontSize: 13,
+    color: '#581c87',
+  },
+  sectionSwitchTextActive: {
+    color: '#ffffff',
+  },
   modeCard: {
     width: '100%',
     backgroundColor: '#ffffff',
@@ -1628,7 +1933,7 @@ const styles = StyleSheet.create({
   },
   modePill: {
     flexGrow: 1,
-    minWidth: '30%',
+    minWidth: '45%',
     paddingVertical: 11,
     paddingHorizontal: 8,
     borderRadius: 12,
@@ -1640,10 +1945,6 @@ const styles = StyleSheet.create({
   modePillActive: {
     backgroundColor: '#7c3aed',
     borderColor: '#581c87',
-  },
-  modePillLocal: {
-    backgroundColor: '#4c1d95',
-    borderColor: '#3b0764',
   },
   modePillText: {
     fontSize: 12.5,
@@ -1747,16 +2048,8 @@ const styles = StyleSheet.create({
     fontSize: 16,
     fontWeight: '700',
   },
-  buttonDisabled: {
-    opacity: 0.45,
-  },
-  photoDisabledNote: {
-    fontSize: 12,
-    color: '#581c87',
-    textAlign: 'center',
-    fontWeight: '500',
-  },
-  demoButton: {
+  demoButtonHalf: {
+    flex: 1,
     backgroundColor: '#ede9fe',
     paddingVertical: 12,
     borderRadius: 12,
@@ -1766,7 +2059,19 @@ const styles = StyleSheet.create({
   },
   demoButtonText: {
     color: '#4c1d95',
-    fontSize: 13.5,
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  randomButtonHalf: {
+    flex: 1,
+    backgroundColor: '#7c3aed',
+    paddingVertical: 12,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  randomButtonText: {
+    color: '#ffffff',
+    fontSize: 13,
     fontWeight: '700',
   },
   imageCard: {
@@ -1877,6 +2182,33 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     borderColor: '#e9d5ff',
   },
+  liveStatsBanner: {
+    width: '100%',
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    backgroundColor: '#faf5ff',
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#e9d5ff',
+    marginBottom: 10,
+  },
+  statRightText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#15803d',
+  },
+  statWrongText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#b91c1c',
+  },
+  statPctText: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: '#581c87',
+  },
   sectionTitle: {
     fontSize: 15.5,
     fontWeight: '700',
@@ -1909,6 +2241,14 @@ const styles = StyleSheet.create({
     borderBottomWidth: 2.2,
     borderBottomColor: '#581c87',
   },
+  cellRightGreen: {
+    backgroundColor: '#dcfce7',
+    borderColor: '#16a34a',
+  },
+  cellWrongRed: {
+    backgroundColor: '#fee2e2',
+    borderColor: '#dc2626',
+  },
   cellBlockHint: {
     backgroundColor: '#f3e8ff',
   },
@@ -1932,6 +2272,14 @@ const styles = StyleSheet.create({
   cellTextOriginal: {
     fontWeight: '800',
     color: '#3b0764',
+  },
+  cellTextRightGreen: {
+    fontWeight: '800',
+    color: '#15803d',
+  },
+  cellTextWrongRed: {
+    fontWeight: '800',
+    color: '#b91c1c',
   },
   cellTextAi: {
     fontWeight: '700',
@@ -1991,7 +2339,7 @@ const styles = StyleSheet.create({
   actionHalfPrimaryText: {
     color: '#ffffff',
     fontWeight: '700',
-    fontSize: 13,
+    fontSize: 12.5,
   },
   actionHalfSecondary: {
     flex: 1,
@@ -2004,6 +2352,19 @@ const styles = StyleSheet.create({
   },
   actionHalfSecondaryText: {
     color: '#581c87',
+    fontWeight: '700',
+    fontSize: 12.5,
+  },
+  solveFullBtn: {
+    width: '100%',
+    marginTop: 8,
+    backgroundColor: '#581c87',
+    paddingVertical: 11,
+    borderRadius: 12,
+    alignItems: 'center',
+  },
+  solveFullBtnText: {
+    color: '#ffffff',
     fontWeight: '700',
     fontSize: 13,
   },
@@ -2104,6 +2465,61 @@ const styles = StyleSheet.create({
     fontSize: 14,
     color: '#334155',
     lineHeight: 22,
+  },
+  historyContainerCard: {
+    width: '100%',
+    backgroundColor: '#ffffff',
+    padding: 16,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: '#e9d5ff',
+  },
+  emptyHistoryText: {
+    fontSize: 13,
+    color: '#64748b',
+    lineHeight: 19,
+  },
+  historyEntryCard: {
+    backgroundColor: '#faf5ff',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 10,
+    borderWidth: 1,
+    borderColor: '#e9d5ff',
+  },
+  historyEntrySelected: {
+    borderColor: '#7c3aed',
+    borderWidth: 2,
+  },
+  historyTopRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 4,
+  },
+  historyStatusBadge: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#3b0764',
+  },
+  historyNote: {
+    fontSize: 11.5,
+    color: '#64748b',
+    marginTop: 6,
+  },
+  historyDetailBox: {
+    marginTop: 12,
+    paddingTop: 14,
+    borderTopWidth: 1,
+    borderTopColor: '#e9d5ff',
+    alignItems: 'center',
+  },
+  historyDetailSummary: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: '#334155',
+    marginBottom: 10,
+    textAlign: 'center',
   },
   webcamBackdrop: {
     flex: 1,
