@@ -53,8 +53,9 @@ export default async function handler(req, res) {
         ?.map((p) => p.text || '')
         .join('')
         .trim() || '';
-
-    return res.status(200).json({ text, modelUsed: targetModel });
+const responseBody = { text, modelUsed: targetModel };
+    console.log('RISPOSTA_SERVER_GEMINI:', JSON.stringify(responseBody));
+    return res.status(200).json(responseBody);
   } catch (err) {
     const isTimeout = err?.name === 'AbortError';
     return res.status(isTimeout ? 504 : 500).json({
