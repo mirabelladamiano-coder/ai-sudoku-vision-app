@@ -21,6 +21,15 @@
     "web": {
       "favicon": "./assets/favicon.png"
     },
+    "plugins": [
+      [
+        "expo-image-picker",
+        {
+          "cameraPermission": "Consenti l'accesso alla fotocamera per fotografare il Sudoku.",
+          "photosPermission": "Consenti l'accesso alla galleria per selezionare una foto del Sudoku."
+        }
+      ]
+    ],
     "extra": {
       "eas": {
         "projectId": "196190d6-09c9-4adb-8044-2bdf6133a04e"
