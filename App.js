@@ -13,6 +13,7 @@ import {
   Platform,
   Modal,
   PanResponder,
+  Share,
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import * as ImagePicker from 'expo-image-picker';
@@ -35,6 +36,35 @@ const DEFAULT_GRID_CORNERS = {
 };
 
 const OVERLAY_BOX_SIZE = 252;
+const APK_DOWNLOAD_URL =
+  'https://expo.dev/artifacts/eas/Uo1QKZ29oG7IPRIVVlre5g1gjxz4ajP4CQpQefLOXX0.apk';
+
+const APK_INSTALL_STEPS = [
+  {
+    step: '1',
+    title: 'Scarica il file .apk sul telefono Android',
+    detail:
+      'Apri il link ufficiale dell’artefatto EAS direttamente dal browser del tuo dispositivo Android (Chrome, Firefox, ecc.) e attendi il completamento del download.',
+  },
+  {
+    step: '2',
+    title: 'Consenti l’installazione da browser/file',
+    detail:
+      'Se Android mostra un avviso di sicurezza, tocca "Impostazioni" e abilita "Consenti da questa fonte" per il browser o per l’app Archivio/Download, poi torna indietro.',
+  },
+  {
+    step: '3',
+    title: 'Avvia l’installazione e concedi i permessi',
+    detail:
+      'Apri il file .apk scaricato, premi "Installa" e, al primo avvio, consenti fotocamera e galleria per fotografare le griglie Sudoku.',
+  },
+  {
+    step: '4',
+    title: 'Controlla la connessione al server AI',
+    detail:
+      'L’app usa il server remoto configurato per l’analisi delle immagini e la sincronizzazione dello storico: assicurati di avere una connessione dati o Wi-Fi attiva.',
+  },
+];
 
 // Lezioni per principianti che partono da zero
 const BEGINNER_LESSONS = [
@@ -936,7 +966,7 @@ function CornerDragHandle({ cornerKey, point, onMoveCorner }) {
 }
 
 export default function App() {
-  const [activeSection, setActiveSection] = useState('play'); // 'play' | 'lessons' | 'history'
+  const [activeSection, setActiveSection] = useState('play'); // 'play' | 'lessons' | 'install' | 'history'
   const [selectedLessonIndex, setSelectedLessonIndex] = useState(0);
 
   const [selectedMode, setSelectedMode] = useState('move'); // 'move' | 'solve'
@@ -1201,6 +1231,7 @@ export default function App() {
   }, [pulseAnim]);
 
   const getAvatarState = () => {
+    if (activeSection === 'install') return { emoji: '📲', label: 'Installazione APK' };
     if (activeSection === 'lessons') return { emoji: '🎓', label: 'Lezione base' };
     if (errorMsg) return { emoji: '🤔', label: 'Controlliamo insieme' };
     if (loading) return { emoji: '🧠', label: 'Analizzo la foto...' };
@@ -1209,6 +1240,30 @@ export default function App() {
     if (moveHint?.isRight === false) return { emoji: '❌', label: 'Mossa sbagliata' };
     if (moveHint) return { emoji: '💡', label: 'Mossa trovata!' };
     return { emoji: '🦉', label: 'Pronto ad aiutarti' };
+  };
+
+  const handleOpenApkDownload = async () => {
+    try {
+      const supported = await Linking.canOpenURL(APK_DOWNLOAD_URL);
+      if (supported) {
+        await Linking.openURL(APK_DOWNLOAD_URL);
+      } else {
+        Alert.alert('Link APK', APK_DOWNLOAD_URL);
+      }
+    } catch (_) {
+      Alert.alert('Link APK', APK_DOWNLOAD_URL);
+    }
+  };
+
+  const handleShareApkLink = async () => {
+    try {
+      await Share.share({
+        message: `Scarica e installa l'APK di AI Sudoku Vision: ${APK_DOWNLOAD_URL}`,
+        url: APK_DOWNLOAD_URL,
+      });
+    } catch (_) {
+      Alert.alert('Link APK', APK_DOWNLOAD_URL);
+    }
   };
 
   const toggleSpeakExplanation = (text) => {
@@ -1818,7 +1873,7 @@ export default function App() {
               <View style={styles.headerTextCol}>
                 <Text style={styles.title}>AI Sudoku Vision & Tutor</Text>
                 <Text style={styles.subtitle}>
-                  Lezioni Base • Foto AI (3.5 → 3.6 → 3.8) • Cronologia
+                  Lezioni Base • APK Android • Foto AI (3.5 → 3.6 → 3.8)
                 </Text>
               </View>
 
@@ -1864,6 +1919,23 @@ export default function App() {
             <TouchableOpacity
               style={[
                 styles.sectionSwitchBtn,
+                activeSection === 'install' && styles.sectionSwitchActive,
+              ]}
+              onPress={() => setActiveSection('install')}
+            >
+              <Text
+                style={[
+                  styles.sectionSwitchText,
+                  activeSection === 'install' && styles.sectionSwitchTextActive,
+                ]}
+              >
+                📲 APK
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={[
+                styles.sectionSwitchBtn,
                 activeSection === 'history' && styles.sectionSwitchActive,
               ]}
               onPress={() => {
@@ -1878,12 +1950,56 @@ export default function App() {
                   activeSection === 'history' && styles.sectionSwitchTextActive,
                 ]}
               >
-                📊 Storico ({history.length})
+                📊 ({history.length})
               </Text>
             </TouchableOpacity>
           </View>
 
-          {activeSection === 'lessons' ? (
+          {activeSection === 'install' ? (
+            <View style={styles.installContainerCard}>
+              <Text style={styles.sectionTitle}>Installazione App APK su Android</Text>
+              <Text style={styles.interactionHelp}>
+                Scarica l’artefatto APK generato tramite EAS Build e installalo direttamente sul tuo dispositivo Android seguendo questi passaggi.
+              </Text>
+
+              <View style={styles.apkLinkBox}>
+                <Text style={styles.apkLinkLabel}>Link diretto APK (EAS Artifact):</Text>
+                <Text selectable style={styles.apkLinkText}>
+                  {APK_DOWNLOAD_URL}
+                </Text>
+
+                <View style={styles.apkButtonsRow}>
+                  <TouchableOpacity
+                    style={styles.apkPrimaryBtn}
+                    onPress={handleOpenApkDownload}
+                  >
+                    <Text style={styles.apkPrimaryBtnText}>⬇️ Scarica APK</Text>
+                  </TouchableOpacity>
+
+                  <TouchableOpacity
+                    style={styles.apkSecondaryBtn}
+                    onPress={handleShareApkLink}
+                  >
+                    <Text style={styles.apkSecondaryBtnText}>📤 Condividi Link</Text>
+                  </TouchableOpacity>
+                </View>
+              </View>
+
+              <View style={styles.installStepsList}>
+                {APK_INSTALL_STEPS.map((item) => (
+                  <View key={item.step} style={styles.installStepCard}>
+                    <View style={styles.installStepHeader}>
+                      <View style={styles.installStepBadge}>
+                        <Text style={styles.installStepBadgeText}>{item.step}</Text>
+                      </View>
+                      <Text style={styles.installStepTitle}>{item.title}</Text>
+                    </View>
+                    <Text style={styles.installStepDetail}>{item.detail}</Text>
+                  </View>
+                ))}
+              </View>
+            </View>
+          ) : activeSection === 'lessons' ? (
             <View style={styles.lessonsContainerCard}>
               <Text style={styles.sectionTitle}>Corso Base per Principianti (Da Zero)</Text>
               <Text style={styles.interactionHelp}>
@@ -2647,13 +2763,13 @@ const styles = StyleSheet.create({
   sectionSwitchRow: {
     width: '100%',
     flexDirection: 'row',
-    gap: 6,
+    gap: 5,
     marginBottom: 14,
   },
   sectionSwitchBtn: {
     flex: 1,
-    paddingVertical: 11,
-    paddingHorizontal: 4,
+    paddingVertical: 10,
+    paddingHorizontal: 3,
     borderRadius: 14,
     backgroundColor: '#ffffff',
     borderWidth: 1.5,
@@ -2666,11 +2782,113 @@ const styles = StyleSheet.create({
   },
   sectionSwitchText: {
     fontWeight: '700',
-    fontSize: 12.5,
+    fontSize: 11.5,
     color: '#581c87',
   },
   sectionSwitchTextActive: {
     color: '#ffffff',
+  },
+  installContainerCard: {
+    width: '100%',
+    backgroundColor: '#ffffff',
+    padding: 16,
+    borderRadius: 18,
+    borderWidth: 1,
+    borderColor: '#e9d5ff',
+  },
+  apkLinkBox: {
+    backgroundColor: '#faf5ff',
+    borderRadius: 14,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#d8b4fe',
+    marginBottom: 14,
+    gap: 8,
+  },
+  apkLinkLabel: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#581c87',
+  },
+  apkLinkText: {
+    fontSize: 11.5,
+    color: '#334155',
+    backgroundColor: '#ffffff',
+    padding: 10,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#e9d5ff',
+  },
+  apkButtonsRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 2,
+  },
+  apkPrimaryBtn: {
+    flex: 1,
+    backgroundColor: '#7c3aed',
+    paddingVertical: 11,
+    borderRadius: 10,
+    alignItems: 'center',
+  },
+  apkPrimaryBtnText: {
+    color: '#ffffff',
+    fontWeight: '700',
+    fontSize: 12.5,
+  },
+  apkSecondaryBtn: {
+    flex: 1,
+    backgroundColor: '#ffffff',
+    paddingVertical: 11,
+    borderRadius: 10,
+    alignItems: 'center',
+    borderWidth: 1.5,
+    borderColor: '#7c3aed',
+  },
+  apkSecondaryBtnText: {
+    color: '#581c87',
+    fontWeight: '700',
+    fontSize: 12.5,
+  },
+  installStepsList: {
+    gap: 10,
+  },
+  installStepCard: {
+    backgroundColor: '#faf5ff',
+    borderRadius: 12,
+    padding: 12,
+    borderWidth: 1,
+    borderColor: '#e9d5ff',
+  },
+  installStepHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 6,
+  },
+  installStepBadge: {
+    width: 24,
+    height: 24,
+    borderRadius: 12,
+    backgroundColor: '#581c87',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  installStepBadgeText: {
+    color: '#ffffff',
+    fontWeight: '800',
+    fontSize: 12,
+  },
+  installStepTitle: {
+    flex: 1,
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: '#3b0764',
+  },
+  installStepDetail: {
+    fontSize: 12.5,
+    color: '#334155',
+    lineHeight: 18,
   },
   lessonsContainerCard: {
     width: '100%',
