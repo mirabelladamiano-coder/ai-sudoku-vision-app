@@ -145,7 +145,7 @@ const BEGINNER_LESSONS = [
     ],
     exampleHighlight: { row: 0, col: 2, value: 4 },
     exampleExplanation:
-      'Premi "Prova questo schema nell’app" qui sotto per caricare una partita di esempio e provare subito a inserire numeri e chiedere un suggerimento.',
+      'Premi "Prova questo schema in Gioca" qui sotto per caricare una partita di esempio e provare subito a inserire numeri e chiedere un suggerimento.',
   },
 ];
 
@@ -1135,10 +1135,9 @@ export default function App() {
       stopWebcamStream();
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
-          facingMode: 'environment',
+          facingMode: { ideal: 'environment' },
           width: { ideal: 640 },
           height: { ideal: 640 },
-          aspectRatio: { ideal: 1 },
         },
         audio: false,
       });
@@ -1159,14 +1158,15 @@ export default function App() {
   const captureFromWebWebcam = async () => {
     if (Platform.OS !== 'web' || !videoRef.current || typeof document === 'undefined') return;
     const videoEl = videoRef.current;
-    const srcWidth = videoEl.videoWidth || 640;
-    const srcHeight = videoEl.videoHeight || 480;
+    const srcWidth = videoEl.videoWidth || 0;
+    const srcHeight = videoEl.videoHeight || 0;
 
     if (!srcWidth || !srcHeight) {
       setWebcamError('Webcam non ancora pronta. Attendi un istante e riprova.');
       return;
     }
 
+    // Ritaglio quadrato centrale identico a ciò che viene mostrato nel riquadro 1:1
     const side = Math.min(srcWidth, srcHeight);
     const sx = Math.floor((srcWidth - side) / 2);
     const sy = Math.floor((srcHeight - side) / 2);
@@ -2530,15 +2530,21 @@ export default function App() {
                       playsInline
                       muted
                       style={{
-                        width: '100%',
-                        height: '100%',
+                        position: 'absolute',
+                        top: '50%',
+                        left: '50%',
+                        transform: 'translate(-50%, -50%)',
+                        minWidth: '100%',
+                        minHeight: '100%',
+                        width: 'auto',
+                        height: 'auto',
                         objectFit: 'cover',
                         display: 'block',
                         backgroundColor: '#111827',
                       }}
                     />
 
-                    {/* Mirino guida 9x9 per inquadrare il Sudoku dritto e centrato */}
+                    {/* Mirino guida 9x9 centrato sull'area 1:1 catturata */}
                     <View pointerEvents="none" style={styles.webcamGuideOverlay}>
                       <View style={styles.webcamGuideFrame}>
                         {Array.from({ length: 9 }).map((_, rIdx) => (
@@ -3562,9 +3568,10 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   webcamVideoBox: {
-    width: '100%',
-    aspectRatio: 1,
-    maxHeight: 360,
+    width: 320,
+    maxWidth: '100%',
+    height: 320,
+    alignSelf: 'center',
     borderRadius: 12,
     overflow: 'hidden',
     backgroundColor: '#111827',
